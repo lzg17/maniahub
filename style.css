@@ -47,6 +47,18 @@ a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 .projected-account h3 { margin: 0; font-size: .95rem; }
 .projected-account dl { margin-block: .65rem; }
 .projected-account p { margin-bottom: 0; }
+.etterna-upload { margin-block: 1rem; }
+.etterna-upload button {
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  padding: .55rem .8rem;
+  color: inherit;
+  background: #242d3e;
+  font: inherit;
+  cursor: pointer;
+}
+.etterna-upload button:disabled { cursor: wait; opacity: .65; }
+.etterna-upload p { margin: .5rem 0; }
 dl { display: flex; flex-wrap: wrap; gap: 1.1rem; }
 dt { font-size: .875rem; }
 dd { margin: .35rem 0 0; font-weight: 700; font-size: 1.3rem; }

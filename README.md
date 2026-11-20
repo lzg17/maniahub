@@ -30,18 +30,24 @@ account rating and rank when the linked profile is available.
 
 ## Import a private Etterna profile
 
-Copy `Etterna.xml` or `Etterna.xml.gz` from your local Etterna
-`Save/LocalProfiles/<profile-id>/` directory to the same host as ManiaHub.
-Confirm which key mode the file contains before importing. The XML format
-does not include a key count on each score. Run this for a 4K profile.
+On the local profile page, choose your key mode and click **Upload Etterna
+save** on the Etterna card. Select `Etterna.xml` or `Etterna.xml.gz` from
+Etterna's `Save/LocalProfiles/<profile-id>/` directory. The page imports
+your scores and replaces the picker with the account stats. Use the mode
+that matches your save, since the file lacks per-score key counts.
+
+The picker is available in the local preview. Use `serve --disable-local-import`
+if forwarding this development server beyond your machine. The CLI remains
+available for bulk chart pairing or updating an existing import.
 
 ```sh
 python3 maniahub.py import-etterna --slug zxuu --keys 4 --local-profile /path/to/Etterna.xml
 python3 maniahub.py refresh-ranks --slug zxuu
 ```
 
-The local import only reads the file and saves normalized score fields in
-SQLite. It needs no password, cookies, or connection to EtternaOnline.
+The local import saves normalized score fields in SQLite and discards the
+uploaded file. It uses no password or cookies. The browser upload refreshes
+the projected rank using public EtternaOnline leaderboard data.
 It keeps a valid rated play per chart and rate, preferring current-version
 scores eligible for the Etterna skillset aggregate. Store the source file
 outside the repository or in the ignored `data/` directory. Imported rows
@@ -71,7 +77,9 @@ depend on the imported score coverage, converted accuracy assumptions,
 and which chart layouts can be matched. `refresh-ranks` samples public
 leaderboard pages, records the observed rank or range, and leaves scores
 on the host. It uses osu!mania and Quaver's mode-specific leaderboards and
-Etterna's 4K leaderboard. Rerun it after importing additional scores.
+Etterna's 4K leaderboard. For osu!mania placements outside the global
+leaderboard's displayed pages, it also checks global ranks returned by
+the country-filtered variant leaderboards.
 The bundled server is for local development.
 
 ## Configure automatic chart comparisons

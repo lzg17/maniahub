@@ -5,12 +5,16 @@ from contextlib import closing
 from datetime import datetime, timezone
 from functools import cache
 from hashlib import md5, sha256
+from hmac import compare_digest
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
 import re
+from secrets import token_urlsafe
 import sqlite3
 import subprocess
 import sys
@@ -23,7 +27,7 @@ from comparisons import (
     ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
-from etterna_local import import_local_profile
+from etterna_local import MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream
 from leaderboard import rank_sample
 
 
@@ -295,7 +299,10 @@ def import_etterna(args):
     with closing(connect(args.database)) as db:
         db.executescript((ROOT / "schema.sql").read_text())
         if args.local_profile:
-            import_local_profile(db, args)
+            rows, projected = import_local_profile(
+                db, args.slug, args.keys, read_profile(args.local_profile), args.charts_dir
+            )
+            print(f"Imported {rows} local Etterna plays for {args.keys}K and saved {projected} projections.")
             return
         link = db.execute("""
             SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'etterna'
@@ -452,6 +459,7 @@ def profile_stats(db, slug, keys):
         linked["etterna"] = {**dict(local), "global_rank": None, "local": True}
         if online:
             linked["etterna"] = {**online, "play_count": local["play_count"]}
+        linked["etterna"]["local_imported"] = True
     official = {game: (row["rating"], row["global_rank"]) for game, row in linked.items()
                 if not row.get("local")}
     if osu:
@@ -459,14 +467,16 @@ def profile_stats(db, slug, keys):
     return osu, linked, official
 
 
-def refresh_projected_ranks(db, slug):
+def refresh_projected_ranks(db, slug, modes=(4, 7), games=GAMES):
     if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
         raise ValueError("This hub profile does not exist.")
     token = None
-    for keys in (4, 7):
+    for keys in modes:
         plays = load_plays(db, slug, keys)
         _, _, official = profile_stats(db, slug, keys)
         for game, (rating, _, _) in account_estimates(plays, official).items():
+            if game not in games:
+                continue
             try:
                 if game == "osu" and token is None:
                     token = osu_token()
@@ -489,17 +499,16 @@ def rank_text(ranks):
     first, last = ranks
     if last is None:
         return f"#{first:,} or lower"
-    if first == last:
-        return f"≈ #{first:,}"
+    if last - first <= 20:
+        return f"≈ #{(first + last) // 2:,}"
     return f"#{first:,}–{last:,}"
 
 
 def render_profile(profile, links, plays, selected, metric, linked_stats, keys, osu_stats,
-                   estimates=None, ranks=None):
+                   estimates=None, ranks=None, upload_token=None):
     name = escape(profile["username"])
     pp = f"{osu_stats['pp']:,.2f} pp" if osu_stats and osu_stats["pp"] is not None else "—"
     rank = f"#{osu_stats['global_rank']:,}" if osu_stats and osu_stats["global_rank"] else "—"
-    synced = datetime.fromisoformat(profile["synced_at"]).strftime("%b %d, %Y · %H:%M UTC")
     estimates = estimates or {}
     ranks = ranks or {}
 
@@ -507,12 +516,16 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
         if game not in estimates:
             return ""
         value, count, basis = estimates[game]
-        rank = rank_text(ranks.get(game))
+        bounds = ranks.get(game)
+        rank = rank_text(bounds)
+        observed_range = ""
+        if bounds and bounds[1] is not None and 0 < bounds[1] - bounds[0] <= 20:
+            observed_range = f' title="Observed rank range #{bounds[0]:,}–{bounds[1]:,}"'
         unit = " pp" if game == "osu" else ""
         return f"""<section class="projected-account">
           <h3>Projected profile</h3>
           <dl><div><dt>Performance</dt><dd>{value:,.2f}{unit}</dd></div>
-              <div><dt>Global rank estimate</dt><dd>{rank}</dd></div></dl>
+              <div><dt>Global rank estimate</dt><dd{observed_range}>{rank}</dd></div></dl>
           <p>{escape(basis)} · {count:,} rated entries</p>
         </section>"""
 
@@ -547,6 +560,16 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             status = "<p>Account stats unavailable from EtternaOnline.</p>"
         else:
             status = "<p>Account stats pending.</p>"
+        if provider == "etterna" and upload_token and not (snapshot and snapshot.get("local_imported")):
+            upload_path = f"/u/{profile['slug']}/etterna-import?keys={keys}"
+            picker = f"""<div class="etterna-upload" data-upload-path="{escape(upload_path)}"
+                              data-upload-token="{escape(upload_token)}">
+                <button type="button">Upload Etterna save</button>
+                <input type="file" accept=".xml,.gz" hidden>
+                <p>Choose Etterna.xml or Etterna.xml.gz for {keys}K.</p>
+                <p role="status" hidden></p>
+              </div>"""
+            status = status + picker if snapshot else picker
         cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
                      f'{status}{detail}{projected_summary(provider)}</article>')
 
@@ -595,8 +618,7 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
           <input type="hidden" name="sort" value="{metric}">{game_fields}
           <label class="mode-picker">Key mode <select name="keys">{mode_options}</select></label>
         </form>
-      </div>
-      <p>osu!mania synced {escape(synced)}</p>"""
+      </div>"""
     return page(name, heading + f"""
       <section class="games" aria-label="Game profiles">{''.join(cards)}</section>
       <section class="plays" id="plays"><h2>Best plays</h2>
@@ -619,7 +641,7 @@ def page(title, content):
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · ManiaHub</title><link rel="stylesheet" href="/style.css">
-<script src="/play-filters.js" defer></script></head>
+<script src="/play-filters.js" defer></script><script src="/etterna-upload.js" defer></script></head>
 <body><header><div><a href="/">ManiaHub</a></div></header>
 <main>{content}</main></body></html>"""
 
@@ -628,8 +650,20 @@ def serve(args):
     args.database.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(args.database)) as db:
         db.executescript((ROOT / "schema.sql").read_text())
-    stylesheet = (ROOT / "style.css").read_bytes()
-    filters_script = (ROOT / "play-filters.js").read_bytes()
+    assets = {
+        "/style.css": ((ROOT / "style.css").read_bytes(), "text/css; charset=utf-8"),
+        **{f"/{name}": ((ROOT / name).read_bytes(), "text/javascript; charset=utf-8")
+           for name in ("play-filters.js", "etterna-upload.js")},
+    }
+    upload_token = token_urlsafe(32)
+
+    def loopback(host):
+        if host == "localhost":
+            return True
+        try:
+            return ip_address(host).is_loopback
+        except ValueError:
+            return False
 
     class Handler(BaseHTTPRequestHandler):
         def send_content(self, status, body, content_type="text/html; charset=utf-8"):
@@ -637,20 +671,82 @@ def serve(args):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; "
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
+                             "script-src 'self'; connect-src 'self'; "
                              "base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        def upload_allowed(self):
+            if args.disable_local_import or not all(loopback(host) for host in (
+                self.server.server_address[0], self.client_address[0],
+            )):
+                return False
+            try:
+                return loopback(urlsplit("//" + self.headers.get("Host", "")).hostname)
+            except ValueError:
+                return False
+
+        def send_json(self, status, payload):
+            self.send_content(status, json.dumps(payload).encode(), "application/json")
+
+        def do_POST(self):
+            target = urlsplit(self.path)
+            match = re.fullmatch(r"/u/([a-z0-9][a-z0-9-]{0,63})/etterna-import", target.path)
+            if not match:
+                self.send_json(404, {"error": "Upload route unavailable."})
+                return
+            slug = match[1]
+            origin = self.headers.get("Origin", "")
+            try:
+                browser_origin = urlsplit(origin)
+                authorized_origin = browser_origin.scheme in ("http", "https") and loopback(browser_origin.hostname)
+            except ValueError:
+                authorized_origin = False
+            candidate = self.headers.get("X-Maniahub-Upload", "")
+            if not (self.upload_allowed() and authorized_origin
+                    and compare_digest(candidate.encode(), upload_token.encode())):
+                self.send_json(403, {"error": "The upload is only available in the local profile preview."})
+                return
+            keys = parse_qs(target.query).get("keys", [""])[0]
+            if keys not in ("4", "7") or self.headers.get_content_type() != "application/octet-stream":
+                self.send_json(400, {"error": "Choose an Etterna save in 4K or 7K mode."})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                length = 0
+            if not 0 < length <= MAX_PROFILE_SIZE:
+                self.send_json(413, {"error": "Choose a valid Etterna save up to 64 MB."})
+                return
+            try:
+                content = self.rfile.read(length)
+                if len(content) != length:
+                    raise ValueError("The upload did not finish.")
+                profile = read_profile_stream(BytesIO(content))
+                with closing(connect(args.database)) as db:
+                    count, _ = import_local_profile(db, slug, int(keys), profile)
+            except (EOFError, OSError, ValueError) as error:
+                message = str(error) if type(error) is ValueError else "Could not read the uploaded Etterna save."
+                self.send_json(400, {"error": message})
+                return
+            except sqlite3.Error:
+                self.send_json(503, {"error": "Could not save the Etterna plays. Try again."})
+                return
+            try:
+                with closing(connect(args.database)) as db:
+                    refresh_projected_ranks(db, slug, modes=(int(keys),), games=("etterna",))
+            except sqlite3.Error:
+                print("Could not update the Etterna rank after saving the upload.", file=sys.stderr)
+            self.send_json(200, {"count": count})
+
         def do_GET(self):
             request_url = urlsplit(self.path)
             path = request_url.path
-            if path == "/style.css":
-                self.send_content(200, stylesheet, "text/css; charset=utf-8")
-                return
-            if path == "/play-filters.js":
-                self.send_content(200, filters_script, "text/javascript; charset=utf-8")
+            if path in assets:
+                self.send_content(200, *assets[path])
                 return
             with closing(connect(args.database)) as db, db:
                 db.execute("BEGIN")
@@ -690,7 +786,8 @@ def serve(args):
                             if row["game"] in estimates and row["rating"] == estimates[row["game"]][0]
                         }
                         body = render_profile(profile, links, plays, selected, metric,
-                                              linked_stats, keys, osu_stats, estimates, ranks)
+                                              linked_stats, keys, osu_stats, estimates, ranks,
+                                              upload_token if self.upload_allowed() else None)
                         self.send_content(200, body.encode())
                         return
             self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
@@ -731,6 +828,7 @@ def main():
     web = commands.add_parser("serve")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8000)
+    web.add_argument("--disable-local-import", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "import-osu":

@@ -10,9 +10,12 @@ def rank_sample(game, keys, rating, request, token, official):
     if game == "etterna" and keys != 4:
         return None
 
-    def fetch(page):
+    def fetch(page, country=None):
         if game == "osu":
-            query = urlencode({"variant": f"{keys}k", "cursor[page]": page})
+            params = {"variant": f"{keys}k", "cursor[page]": page}
+            if country:
+                params["country"] = country
+            query = urlencode(params)
             payload = json.loads(request(f"/api/v2/rankings/mania/performance?{query}", token=token))
             return [(row["global_rank"], row["pp"]) for row in payload["ranking"]
                     if row.get("global_rank") and row.get("pp") is not None]
@@ -29,21 +32,30 @@ def rank_sample(game, keys, rating, request, token, official):
 
     native_value, native_rank = official.get(game, (None, None))
     samples = [(native_rank, native_value)] if native_rank and native_value is not None else []
-    low = 1
+    def search(limit, country=None, budget=15):
+        low = 1
+        for _ in range(budget):
+            if low > limit:
+                break
+            page = (low + limit) // 2
+            rows = fetch(page, country)
+            if not rows:
+                limit = page - 1
+                continue
+            samples.extend(rows)
+            if rating > rows[0][1]:
+                limit = page - 1
+            elif rating < rows[-1][1]:
+                low = page + 1
+            else:
+                break
+
     limit = 200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
-    for _ in range(15):
-        if low > limit:
-            break
-        page = (low + limit) // 2
-        rows = fetch(page)
-        if not rows:
-            limit = page - 1
-            continue
-        samples.extend(rows)
-        if rating > rows[0][1]:
-            limit = page - 1
-        elif rating < rows[-1][1]:
-            low = page + 1
-        else:
-            break
+    search(limit)
+    if game == "osu":
+        for country in ("US", "KR"):
+            first, last = rank_bounds(rating, samples)
+            if last is not None and last - first <= 10:
+                break
+            search(200, country, budget=8)
     return rank_bounds(rating, samples) if samples else None

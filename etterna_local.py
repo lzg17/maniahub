@@ -32,13 +32,17 @@ def number(value, minimum=0, maximum=100):
 
 def read_profile(path):
     with path.open("rb") as raw:
-        compressed = raw.read(2) == b"\x1f\x8b"
-        raw.seek(0)
-        if compressed:
-            with gzip.GzipFile(fileobj=raw) as archive:
-                content = archive.read(MAX_PROFILE_SIZE + 1)
-        else:
-            content = raw.read(MAX_PROFILE_SIZE + 1)
+        return read_profile_stream(raw)
+
+
+def read_profile_stream(raw):
+    compressed = raw.read(2) == b"\x1f\x8b"
+    raw.seek(0)
+    if compressed:
+        with gzip.GzipFile(fileobj=raw) as archive:
+            content = archive.read(MAX_PROFILE_SIZE + 1)
+    else:
+        content = raw.read(MAX_PROFILE_SIZE + 1)
     if len(content) > MAX_PROFILE_SIZE:
         raise ValueError("The Etterna profile exceeded the size limit.")
     xml = content.decode("utf-8-sig")
@@ -85,41 +89,42 @@ def local_plays(root):
                 yield chart_key, chart.get("Song"), chart.get("Steps"), rate, score_key, accuracy, ssr, values
 
 
-def import_local_profile(db, args):
-    if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (args.slug,)).fetchone():
+def import_local_profile(db, slug, keys, profile, charts_dir=None):
+    if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
         raise ValueError("Import the hub profile before adding local Etterna scores.")
-    profile = read_profile(args.local_profile)
     rows = []
     charts = {}
     for chart_key, song, difficulty, rate, key, accuracy, ssr, skillsets in local_plays(profile):
-        if args.charts_dir and chart_key not in charts:
-            path = args.charts_dir / f"{chart_key}.osu"
+        if charts_dir and chart_key not in charts:
+            path = charts_dir / f"{chart_key}.osu"
             charts[chart_key] = None
             if path.is_file():
                 with path.open("rb") as chart:
                     content = chart.read(4 * 1024 * 1024 + 1)
                 if len(content) > 4 * 1024 * 1024:
                     raise ValueError(f"Paired chart {chart_key} exceeded the size limit.")
-                mania_notes(content, args.keys)
+                mania_notes(content, keys)
                 charts[chart_key] = {"content": content, "sha256": sha256(content).hexdigest()}
         chart = charts.get(chart_key)
-        rows.append((args.slug, args.keys, key, chart_key, song, difficulty, accuracy, rate, ssr,
+        rows.append((slug, keys, key, chart_key, song, difficulty, accuracy, rate, ssr,
                      json.dumps(skillsets) if skillsets else None, chart["sha256"] if chart else None))
 
-    rating = number(profile.findtext("GeneralData/PlayerRating")) if args.keys == 4 else None
+    if not rows:
+        raise ValueError("This Etterna save contains no valid rated plays.")
+    rating = number(profile.findtext("GeneralData/PlayerRating")) if keys == 4 else None
     with db:
-        db.execute("DELETE FROM etterna_scores WHERE profile_slug = ? AND key_count = ?", (args.slug, args.keys))
+        db.execute("DELETE FROM etterna_scores WHERE profile_slug = ? AND key_count = ?", (slug, keys))
         db.executemany("INSERT INTO etterna_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
         db.execute("INSERT OR REPLACE INTO etterna_local_stats VALUES (?, ?, ?, ?)",
-                   (args.slug, args.keys, rating, len(rows)))
+                   (slug, keys, rating, len(rows)))
     scenarios = {(row[3], row[7]) for row in rows if row[10] is not None and 0.5 <= row[7] <= 2}
     projected = 0
     for chart_key, rate in sorted(scenarios):
         for target in ("pp", "quaver"):
             try:
-                project_chart(db, charts[chart_key], args.keys, rate, target, source="etterna")
+                project_chart(db, charts[chart_key], keys, rate, target, source="etterna")
             except (ImportError, OSError, ValueError, subprocess.SubprocessError):
                 print(f"Etterna chart {chart_key}: {target} projection unavailable.", file=sys.stderr)
             else:
                 projected += 1
-    print(f"Imported {len(rows)} local Etterna plays for {args.keys}K and saved {projected} projections.")
+    return len(rows), projected
