@@ -11,6 +11,7 @@ import sys
 from functools import cache
 from xml.etree import ElementTree
 
+from accuracy import percent_text
 from comparisons import OSU_VERSION, QUAVER_VERSION, chart_layout, mania_notes, osu_rating, quaver_rating
 from timing_estimates import MODEL_VERSION, TARGETS, replay_judgements, target_histograms
 
@@ -108,15 +109,16 @@ def local_plays(root, *, include_evidence=False):
                 nocc = score.findtext("NoChordCohesion", "").lower() in ("1", "true")
                 eligible = current and nocc and all(value is not None for value in values.values())
                 candidate = (ssr, score_key, accuracy, values if eligible else None,
-                             score_evidence(score) if include_evidence else None)
+                             score_evidence(score) if include_evidence else None,
+                             score.findtext("WifeScore") if accuracy is not None else None)
                 if "any" not in best or candidate[:2] > best["any"][:2]:
                     best["any"] = candidate
                 if eligible and ("eligible" not in best or candidate[:2] > best["eligible"][:2]):
                     best["eligible"] = candidate
             if best:
-                ssr, score_key, accuracy, values, evidence = best.get("eligible", best["any"])
+                ssr, score_key, accuracy, values, evidence, source_accuracy = best.get("eligible", best["any"])
                 play = (chart_key, chart.get("Song"), chart.get("Steps"), rate, score_key, accuracy, ssr, values)
-                yield (*play, evidence) if include_evidence else play
+                yield (*play, evidence, source_accuracy) if include_evidence else play
 
 
 def import_local_profile(db, slug, keys, profile, charts_dir=None):
@@ -124,12 +126,13 @@ def import_local_profile(db, slug, keys, profile, charts_dir=None):
         raise ValueError("Import the hub profile before adding local Etterna scores.")
     rows = []
     inputs = []
+    display_accuracy = []
     charts = {}
     paired = dict(db.execute("""
         SELECT DISTINCT chart_key, chart_sha256 FROM etterna_scores
         WHERE profile_slug = ? AND key_count = ? AND chart_sha256 IS NOT NULL
     """, (slug, keys)))
-    for chart_key, song, difficulty, rate, key, accuracy, ssr, skillsets, evidence in local_plays(
+    for chart_key, song, difficulty, rate, key, accuracy, ssr, skillsets, evidence, source_accuracy in local_plays(
         profile, include_evidence=True
     ):
         if charts_dir and chart_key not in charts:
@@ -145,6 +148,8 @@ def import_local_profile(db, slug, keys, profile, charts_dir=None):
                      chart["sha256"] if chart else paired.get(chart_key)))
         if evidence is not None:
             inputs.append((slug, keys, key, json.dumps(evidence)))
+        if source_accuracy is not None:
+            display_accuracy.append((slug, "etterna", keys, key, percent_text(source_accuracy)))
 
     if not rows:
         raise ValueError("This Etterna save contains no valid rated plays.")
@@ -155,6 +160,10 @@ def import_local_profile(db, slug, keys, profile, charts_dir=None):
         db.execute("DELETE FROM etterna_scores WHERE profile_slug = ? AND key_count = ?", (slug, keys))
         db.executemany("INSERT INTO etterna_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
         db.executemany("INSERT INTO etterna_score_inputs VALUES (?, ?, ?, ?)", inputs)
+        db.execute("""
+            DELETE FROM native_score_accuracy WHERE profile_slug = ? AND provider = 'etterna' AND key_count = ?
+        """, (slug, keys))
+        db.executemany("INSERT INTO native_score_accuracy VALUES (?, ?, ?, ?, ?)", display_accuracy)
         db.execute("INSERT OR REPLACE INTO etterna_local_stats VALUES (?, ?, ?, ?)",
                    (slug, keys, rating, len(rows)))
     projected, _ = recalculate_local_charts(db, slug, keys)

@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from functools import cache
 from hashlib import md5, sha256
 from hmac import compare_digest
@@ -25,6 +26,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from account_projections import account_estimates
+from accuracy import classic_accuracy, percent_text
 from comparisons import (
     ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
@@ -107,7 +109,7 @@ def fetch_osu(osu_id, limit):
         page = json.loads(request(
             f"/api/v2/users/{osu_id}/scores/best?mode=mania&limit={size}&offset={offset}",
             token=token,
-        ))
+        ), parse_float=Decimal)
         if not isinstance(page, list):
             raise ValueError("Unexpected osu! score response.")
         before = len(seen)
@@ -149,15 +151,22 @@ def import_profile(args):
     profile, scores = fetch_osu(args.osu_id, args.limit)
     stats = profile.get("statistics") or {}
     rows = []
+    display_accuracy = []
     for position, score in enumerate(scores, 1):
         beatmap = score.get("beatmap") or {}
         beatmapset = score.get("beatmapset") or {}
         key_count = osu_play_key_count(score, beatmap)
         beatmap_id = beatmap.get("id") or score.get("beatmap_id")
+        accuracy = score.get("accuracy")
+        pp = score.get("pp")
+        if accuracy is not None:
+            display_accuracy.append((args.slug, "osu", int(key_count or 0),
+                                     str(score["id"]), percent_text(accuracy)))
         rows.append((
             args.slug, score["id"], position, beatmap_id, beatmapset.get("title"),
-            beatmap.get("version"), key_count, score.get("accuracy"), score.get("pp"),
-            json.dumps(score.get("mods") or []), json.dumps(score.get("statistics") or {}),
+            beatmap.get("version"), float(key_count) if key_count is not None else None,
+            float(accuracy) if accuracy is not None else None, float(pp) if pp is not None else None,
+            json.dumps(score.get("mods") or [], default=float), json.dumps(score.get("statistics") or {}),
             score.get("ended_at") or score.get("created_at"),
         ))
 
@@ -187,6 +196,8 @@ def import_profile(args):
                     """, (args.slug, keys, variant.get("pp"), variant.get("global_rank")))
             db.execute("DELETE FROM osu_scores WHERE profile_slug = ?", (args.slug,))
             db.executemany("INSERT INTO osu_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            db.execute("DELETE FROM native_score_accuracy WHERE profile_slug = ? AND provider = 'osu'", (args.slug,))
+            db.executemany("INSERT OR REPLACE INTO native_score_accuracy VALUES (?, ?, ?, ?, ?)", display_accuracy)
             for provider, handle in (("quaver", args.quaver_id), ("etterna", args.etterna)):
                 if handle:
                     db.execute("""
@@ -262,6 +273,7 @@ def import_quaver(args):
                 ))
         rows = {}
         scenarios = {}
+        display_accuracy = {}
         for mode, keys in ((1, 4), (2, 7)):
             for score in quaver_best_scores(quaver_id, mode):
                 if score["user_id"] != quaver_id or score["mode"] != mode or score["failed"]:
@@ -269,14 +281,19 @@ def import_quaver(args):
                 chart = score.get("map") or {}
                 accuracy = score.get("accuracy")
                 score_id = score["id"]
+                if accuracy is not None:
+                    display_accuracy[score_id] = (
+                        args.slug, "quaver", keys, str(score_id), percent_text(accuracy, fraction=False)
+                    )
+                rating = score.get("performance_rating")
                 chart_md5 = score.get("map_md5")
                 if isinstance(chart_md5, str) and re.fullmatch(r"[0-9a-f]{32}", chart_md5):
                     rate = quaver_score_rate(score.get("modifiers", 0))
                     scenarios[score_id] = (args.slug, score_id, chart_md5, rate)
                 rows[score_id] = (
                     args.slug, quaver_id, score_id, chart.get("id"), chart.get("title"),
-                    chart.get("difficulty_name"), keys, None if accuracy is None else accuracy / 100,
-                    score.get("performance_rating"),
+                    chart.get("difficulty_name"), keys, None if accuracy is None else float(accuracy / 100),
+                    float(rating) if rating is not None else None,
                 )
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -291,6 +308,8 @@ def import_quaver(args):
             db.execute("DELETE FROM quaver_scores WHERE profile_slug = ?", (args.slug,))
             db.executemany("INSERT INTO quaver_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows.values())
             db.executemany("INSERT INTO quaver_score_charts VALUES (?, ?, ?, ?)", scenarios.values())
+            db.execute("DELETE FROM native_score_accuracy WHERE profile_slug = ? AND provider = 'quaver'", (args.slug,))
+            db.executemany("INSERT INTO native_score_accuracy VALUES (?, ?, ?, ?, ?)", display_accuracy.values())
         print(f"Imported Quaver account stats and {len(rows)} best plays at /u/{args.slug}.", flush=True)
         project_quaver_scores(db, args.slug)
 
@@ -301,7 +320,7 @@ def quaver_best_scores(quaver_id, mode):
     while True:
         scores = json.loads(request(
             f"/v2/user/{quaver_id}/scores/{mode}/best?limit=50&page={page}", origin=QUAVER
-        ))["scores"]
+        ), parse_float=Decimal)["scores"]
         if not isinstance(scores, list):
             raise ValueError("Unexpected Quaver score response.")
         new = [score for score in scores if score["id"] not in seen]
@@ -403,6 +422,9 @@ def sort_plays(plays, metric):
 
 
 def load_plays(db, slug, keys):
+    source_accuracy = {(row["provider"], row["score_key"]): row["percent"] for row in db.execute("""
+        SELECT provider, score_key, percent FROM native_score_accuracy WHERE profile_slug = ? AND key_count = ?
+    """, (slug, keys))}
     projections = {}
     for projection in db.execute("""
         SELECT DISTINCT chart.beatmap_id, p.target, p.rate, p.rating, ps.skillsets
@@ -446,6 +468,8 @@ def load_plays(db, slug, keys):
         projected = projections.get((beatmap_id, rate), {})
         plays.append({
             **dict(score), "game": "osu", "mods": mods, "projected": projected,
+            "accuracy_text": source_accuracy.get(("osu", str(score["score_id"]))),
+            "classic_accuracy": classic_accuracy(json.loads(score["statistics"]), raw_mods),
             "rate": rate,
             "ratings": {"pp": score["pp"], **{target: row["rating"] for target, row in projected.items()}},
             "chart_identity": score["layout_sha256"] or ("osu", beatmap_id or score["score_id"]),
@@ -465,6 +489,7 @@ def load_plays(db, slug, keys):
         speed = f"{score['rate']:.2f}×" if score["rate"] not in (None, 1.0) else ""
         plays.append({
             **dict(score), "game": "quaver", "mods": speed, "projected": projected,
+            "accuracy_text": source_accuracy.get(("quaver", str(score["score_id"]))),
             "ratings": {"quaver": score["rating"], **{target: row["rating"] for target, row in projected.items()}},
             "chart_identity": score["layout_sha256"] or ("quaver", score["map_id"] or score["score_id"]),
             "skillsets": projected_skillsets(projected), "url": None,
@@ -487,6 +512,7 @@ def load_plays(db, slug, keys):
         projected = etterna_projections.get(score["score_key"], {})
         plays.append({
             **dict(score), "game": "etterna", "mods": f"{score['rate']:.2f}×", "projected": projected,
+            "accuracy_text": source_accuracy.get(("etterna", score["score_key"])),
             "ratings": {"etterna": score["ssr"], **{
                 target: (row["estimate_low"] + row["estimate_high"]) / 2 for target, row in projected.items()
             }},
@@ -590,6 +616,20 @@ def rank_text(ranks):
     if last - first <= 20:
         return f"≈ #{(first + last) // 2:,}"
     return f"#{first:,}–{last:,}"
+
+
+def accuracy_cell(play):
+    source = play.get("accuracy_text")
+    if source is None and play["accuracy"] is not None:
+        source = percent_text(play["accuracy"])
+    classic = play.get("classic_accuracy")
+    if classic is None:
+        return f"<td>{escape(source or '—')}</td>"
+    numerator, denominator = classic
+    title = f"Classic accuracy · {numerator:,} of {denominator:,} judgement points"
+    if source is not None:
+        title += f" · Modern API accuracy {source}"
+    return f'<td title="{escape(title)}">{percent_text(numerator / denominator)}</td>'
 
 
 def render_profile(profile, links, plays, selected, metric, linked_stats, keys, osu_stats,
@@ -697,7 +737,6 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             title = f'<a href="{escape(play["url"])}">{title}</a>'
         difficulty = escape(play["difficulty"] or "")
         key_label = f"{play['key_count']:g}K" if play["key_count"] else "—"
-        accuracy = f"{play['accuracy']:.2%}" if play["accuracy"] is not None else "—"
         metrics = []
         for column in METRICS:
             value = play["ratings"].get(column)
@@ -718,7 +757,7 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
                 tooltip = f' title="{reason}"'
             metrics.append(f"<td{tooltip}>{displayed}</td>")
         rows.append(f'<tr><td>{GAMES[play["game"]]}</td><td>{title}<span>{difficulty}</span></td>'
-                    f'<td>{key_label}</td><td>{escape(play["mods"]) or "—"}</td><td>{accuracy}</td>'
+                    f'<td>{key_label}</td><td>{escape(play["mods"]) or "—"}</td>{accuracy_cell(play)}'
                     f'{"".join(metrics)}</tr>')
     rows_html = "".join(rows) or '<tr><td colspan="8">No plays imported for the selected games.</td></tr>'
     filters = "".join(

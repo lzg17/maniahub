@@ -53,6 +53,15 @@ CREATE TABLE IF NOT EXISTS osu_scores (
     PRIMARY KEY (profile_slug, score_id)
 );
 
+CREATE TABLE IF NOT EXISTS native_score_accuracy (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('osu', 'quaver', 'etterna')),
+    key_count INTEGER NOT NULL,
+    score_key TEXT NOT NULL,
+    percent TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, provider, key_count, score_key)
+);
+
 CREATE TABLE IF NOT EXISTS osu_charts (
     beatmap_id INTEGER PRIMARY KEY,
     sha256 TEXT NOT NULL,
