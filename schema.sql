@@ -132,6 +132,11 @@ CREATE TABLE IF NOT EXISTS etterna_projections (
     PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
 );
 
+CREATE TABLE IF NOT EXISTS etterna_chart_files (
+    sha256 TEXT PRIMARY KEY,
+    content BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chart_layouts (
     chart_sha256 TEXT PRIMARY KEY,
     layout_sha256 TEXT NOT NULL

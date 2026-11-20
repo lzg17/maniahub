@@ -55,8 +55,10 @@ are visible on the hub profile, so keep the instance private if the scores
 should stay private.
 
 The XML contains scores and chart keys. To calculate PP and Quaver rating
-for those rows, pass `--charts-dir /path/to/charts`. Provide equivalent
-native mania conversions named by the Etterna key, such as
+for those rows, click **Add charts and recalculate** after importing your
+save, or use `--charts-dir /path/to/charts` with the CLI. Provide equivalent
+native mania conversions named by the Etterna key, visible on hover over
+the song title, such as
 `X<40-hex-characters>.osu`. The importer checks the mode and uses the score's
 rate. The operator supplies the chart pairing. When no chart is paired,
 the native SSR and available native skillsets still import.

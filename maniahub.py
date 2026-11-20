@@ -27,7 +27,10 @@ from comparisons import (
     ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
-from etterna_local import MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream
+from etterna_local import (
+    MAX_CHART_SIZE, MAX_PROFILE_SIZE, import_local_profile, pair_local_chart, read_profile,
+    read_profile_stream, recalculate_local_charts,
+)
 from leaderboard import rank_sample
 
 
@@ -560,13 +563,19 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             status = "<p>Account stats unavailable from EtternaOnline.</p>"
         else:
             status = "<p>Account stats pending.</p>"
-        if provider == "etterna" and upload_token and not (snapshot and snapshot.get("local_imported")):
+        if provider == "etterna" and upload_token:
             upload_path = f"/u/{profile['slug']}/etterna-import?keys={keys}"
+            charts = snapshot and snapshot.get("local_imported")
+            label = "Add charts and recalculate" if charts else "Upload Etterna save"
+            accept = ".osu" if charts else ".xml,.gz"
+            multiple = " multiple" if charts else ""
+            instructions = ("Choose matching .osu charts named by their Etterna chart keys." if charts
+                            else f"Choose Etterna.xml or Etterna.xml.gz for {keys}K.")
             picker = f"""<div class="etterna-upload" data-upload-path="{escape(upload_path)}"
-                              data-upload-token="{escape(upload_token)}">
-                <button type="button">Upload Etterna save</button>
-                <input type="file" accept=".xml,.gz" hidden>
-                <p>Choose Etterna.xml or Etterna.xml.gz for {keys}K.</p>
+                              data-upload-token="{escape(upload_token)}" data-upload-kind="{"charts" if charts else "save"}">
+                <button type="button">{label}</button>
+                <input type="file" accept="{accept}"{multiple} hidden>
+                <p>{instructions}</p>
                 <p role="status" hidden></p>
               </div>"""
             status = status + picker if snapshot else picker
@@ -578,6 +587,8 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
         title = escape(play["title"] or "Untitled chart")
         if play["url"]:
             title = f'<a href="{escape(play["url"])}">{title}</a>'
+        elif play["game"] == "etterna" and play.get("chart_key"):
+            title = f'<abbr title="{escape(play["chart_key"])}">{title}</abbr>'
         difficulty = escape(play["difficulty"] or "")
         key_label = f"{play['key_count']:g}K" if play["key_count"] else "—"
         accuracy = f"{play['accuracy']:.2%}" if play["accuracy"] is not None else "—"
@@ -710,24 +721,39 @@ def serve(args):
                     and compare_digest(candidate.encode(), upload_token.encode())):
                 self.send_json(403, {"error": "The upload is only available in the local profile preview."})
                 return
-            keys = parse_qs(target.query).get("keys", [""])[0]
-            if keys not in ("4", "7") or self.headers.get_content_type() != "application/octet-stream":
-                self.send_json(400, {"error": "Choose an Etterna save in 4K or 7K mode."})
+            query = parse_qs(target.query)
+            keys = query.get("keys", [""])[0]
+            action = query.get("action", ["save"])[0]
+            if keys not in ("4", "7") or action not in ("save", "pair", "calculate"):
+                self.send_json(400, {"error": "Choose the 4K or 7K mode for this import."})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
-            if not 0 < length <= MAX_PROFILE_SIZE:
-                self.send_json(413, {"error": "Choose a valid Etterna save up to 64 MB."})
+            limit = MAX_CHART_SIZE if action == "pair" else MAX_PROFILE_SIZE
+            if action != "calculate" and (not 0 < length <= limit
+                                          or self.headers.get_content_type() != "application/octet-stream"):
+                self.send_json(413, {"error": f"Choose a valid file up to {limit // (1024 * 1024)} MB."})
+                return
+            if action == "calculate" and length != 0:
+                self.send_json(400, {"error": "This action does not accept an uploaded file."})
                 return
             try:
                 content = self.rfile.read(length)
                 if len(content) != length:
                     raise ValueError("The upload did not finish.")
-                profile = read_profile_stream(BytesIO(content))
                 with closing(connect(args.database)) as db:
-                    count, _ = import_local_profile(db, slug, int(keys), profile)
+                    if action == "pair":
+                        pair_local_chart(db, slug, int(keys), query.get("name", [""])[0], content)
+                        self.send_json(200, {"paired": True})
+                        return
+                    if action == "calculate":
+                        count, total = recalculate_local_charts(db, slug, int(keys))
+                    else:
+                        profile = read_profile_stream(BytesIO(content))
+                        count, _ = import_local_profile(db, slug, int(keys), profile)
+                        total = count
             except (EOFError, OSError, ValueError) as error:
                 message = str(error) if type(error) is ValueError else "Could not read the uploaded Etterna save."
                 self.send_json(400, {"error": message})
@@ -737,10 +763,11 @@ def serve(args):
                 return
             try:
                 with closing(connect(args.database)) as db:
-                    refresh_projected_ranks(db, slug, modes=(int(keys),), games=("etterna",))
+                    games = ("etterna",) if action == "save" else ("osu", "quaver", "etterna")
+                    refresh_projected_ranks(db, slug, modes=(int(keys),), games=games)
             except sqlite3.Error:
                 print("Could not update the Etterna rank after saving the upload.", file=sys.stderr)
-            self.send_json(200, {"count": count})
+            self.send_json(200, {"count": count, "total": total})
 
         def do_GET(self):
             request_url = urlsplit(self.path)
