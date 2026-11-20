@@ -41,6 +41,9 @@ a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 .quaver { --accent: #92d9ff; }
 .etterna { --accent: #c3b5ff; }
 .game a, .game p { font-size: .9rem; }
+.game-mode { margin-block: .8rem; }
+.game-mode h3 { margin: 0; font-size: .9rem; }
+.game-mode dl { margin-block: .35rem 0; }
 dl { display: flex; flex-wrap: wrap; gap: 1.1rem; }
 dt { font-size: .875rem; }
 dd { margin: .35rem 0 0; font-weight: 700; font-size: 1.3rem; }
@@ -72,7 +75,8 @@ th[aria-sort] { color: #edf2fb; }
 }
 .play-filters label, .play-filters legend { font-size: .9rem; }
 .play-filters legend { margin-bottom: .35rem; color: var(--muted); }
-.play-filters :is(select, button) {
+.play-sort { margin-inline-start: auto; }
+.play-filters select {
   font: inherit;
   padding: .4rem .65rem;
   border: 1px solid var(--line);
@@ -80,6 +84,4 @@ th[aria-sort] { color: #edf2fb; }
   color: inherit;
   background: #242d3e;
 }
-.play-filters select { appearance: none; }
-.play-filters button { cursor: pointer; }
 .table-scroll td[colspan] { text-align: left; }

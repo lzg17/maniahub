@@ -13,7 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
@@ -51,14 +51,14 @@ def credentials():
     return values
 
 
-def request(path, *, token=None, form=None):
+def request(path, *, token=None, form=None, origin=OSU):
     headers = {"User-Agent": "Maniahub/0.1", "X-API-Version": "20220705"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = urlencode(form).encode() if form else None
     if data:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    with urlopen(Request(OSU + path, data=data, headers=headers), timeout=15) as response:
+    with urlopen(Request(origin + path, data=data, headers=headers), timeout=15) as response:
         content = response.read(MAX_RESPONSE + 1)
     if len(content) > MAX_RESPONSE:
         raise ValueError("osu! response exceeded the size limit.")
@@ -166,15 +166,23 @@ def import_quaver(args):
         if link is None:
             raise ValueError("Link a Quaver account to this profile before importing its plays.")
         quaver_id = int(link["handle"])
+        origin = "https://api.quavergame.com"
+        user = json.loads(request(f"/v2/user/{quaver_id}", origin=origin))["user"]
+        if user["id"] != quaver_id:
+            raise ValueError("Quaver returned a different account.")
+        synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        snapshots = []
+        for key_count in (4, 7):
+            stats = user.get(f"stats_keys{key_count}")
+            if stats:
+                snapshots.append((
+                    args.slug, "quaver", link["handle"], f"{key_count}K",
+                    stats.get("overall_performance_rating"), (stats.get("ranks") or {}).get("global"),
+                    stats.get("play_count"), synced_at,
+                ))
         rows = {}
         for mode, keys in ((1, 4), (2, 7)):
-            url = f"https://api.quavergame.com/v2/user/{quaver_id}/scores/{mode}/best"
-            req = Request(url, headers={"User-Agent": "Maniahub/0.1", "Accept": "application/json"})
-            with urlopen(req, timeout=15) as response:
-                content = response.read(MAX_RESPONSE + 1)
-            if len(content) > MAX_RESPONSE:
-                raise ValueError("Quaver response exceeded the size limit.")
-            scores = json.loads(content)["scores"]
+            scores = json.loads(request(f"/v2/user/{quaver_id}/scores/{mode}/best", origin=origin))["scores"]
             if not isinstance(scores, list):
                 raise ValueError("Unexpected Quaver score response.")
             for score in scores:
@@ -195,9 +203,45 @@ def import_quaver(args):
             """, (args.slug,)).fetchone()
             if current is None or current["handle"] != link["handle"]:
                 raise ValueError("The linked Quaver account changed during the import.")
+            db.execute("DELETE FROM linked_profile_stats WHERE profile_slug = ? AND provider = 'quaver'",
+                       (args.slug,))
+            db.executemany("INSERT INTO linked_profile_stats VALUES (?, ?, ?, ?, ?, ?, ?, ?)", snapshots)
             db.execute("DELETE FROM quaver_scores WHERE profile_slug = ?", (args.slug,))
             db.executemany("INSERT INTO quaver_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows.values())
-    print(f"Imported {len(rows)} Quaver best plays at /u/{args.slug}.")
+    print(f"Imported Quaver account stats and {len(rows)} best plays at /u/{args.slug}.")
+
+
+def import_etterna(args):
+    with closing(connect(args.database)) as db:
+        db.executescript((ROOT / "schema.sql").read_text())
+        link = db.execute("""
+            SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'etterna'
+        """, (args.slug,)).fetchone()
+        if link is None:
+            raise ValueError("Link an Etterna account to this profile before importing its stats.")
+        handle = link["handle"]
+        try:
+            raw = request(f"/api/users/{quote(handle, safe='')}", origin="https://api.etternaonline.com")
+        except HTTPError as error:
+            if error.code == 404:
+                raise ValueError("EtternaOnline did not return a public profile for this account.") from error
+            raise
+        user = json.loads(raw)["data"]
+        if user["username"].casefold() != handle.casefold():
+            raise ValueError("EtternaOnline returned a different account.")
+        rating = float(user["overall"]) if user.get("overall") is not None else None
+        rank = user.get("rank")
+        synced_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with db:
+            db.execute("""
+                INSERT INTO linked_profile_stats
+                SELECT profile_slug, provider, handle, 'Overall', ?, ?, NULL, ?
+                FROM profile_links WHERE profile_slug = ? AND provider = 'etterna' AND handle = ?
+                ON CONFLICT(profile_slug, provider, mode) DO UPDATE SET
+                    handle = excluded.handle, rating = excluded.rating,
+                    global_rank = excluded.global_rank, synced_at = excluded.synced_at
+            """, (rating, rank, synced_at, args.slug, handle))
+    print(f"Imported Etterna account stats at /u/{args.slug}.")
 
 
 def sort_plays(plays, metric):
@@ -244,7 +288,7 @@ def load_plays(db, slug):
     return plays
 
 
-def render_profile(profile, links, plays, selected, metric):
+def render_profile(profile, links, plays, selected, metric, linked_stats):
     name = escape(profile["username"])
     pp = f"{profile['pp']:,.2f}" if profile["pp"] is not None else "Unavailable"
     rank = f"#{profile['global_rank']:,}" if profile["global_rank"] is not None else "Unavailable"
@@ -262,9 +306,27 @@ def render_profile(profile, links, plays, selected, metric):
         handle = links.get(provider)
         detail = (f'<a href="{origin}{quote(handle, safe="")}">Open {label} profile</a>'
                   if handle else "<span>Profile link pending</span>")
-        status = "Profile linked · Stats pending" if handle else "Stats pending"
+        stats = []
+        for snapshot in linked_stats.get(provider, ()):
+            rating = snapshot["rating"]
+            rank = snapshot["global_rank"]
+            count = snapshot["play_count"]
+            fields = (("Rating", f"{rating:,.2f}" if rating is not None else None),
+                      ("Global rank", f"#{rank:,}" if rank is not None and rank > 0 else None),
+                      ("Plays", f"{count:,}" if count is not None else None))
+            values = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>"
+                             for label, value in fields if value is not None)
+            if values:
+                stats.append(f'<div class="game-mode"><h3>{escape(snapshot["mode"])}</h3>'
+                             f'<dl>{values}</dl></div>')
+        if stats:
+            status = "".join(stats)
+        elif handle and provider == "etterna":
+            status = "<p>Account stats unavailable from EtternaOnline.</p>"
+        else:
+            status = "<p>Account stats pending.</p>"
         cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
-                     f'<p>{status}</p>{detail}</article>')
+                     f'{status}{detail}</article>')
 
     rows = []
     for play in sort_plays((play for play in plays if play["game"] in selected), metric):
@@ -305,8 +367,7 @@ def render_profile(profile, links, plays, selected, metric):
         <form class="play-filters" method="get" action="#plays">
           <input type="hidden" name="filter" value="1">
           <fieldset><legend>Games</legend>{filters}</fieldset>
-          <label>Sort by <select name="sort">{options}</select></label>
-          <button type="submit">Apply</button>
+          <label class="play-sort">Sort by <select name="sort">{options}</select></label>
         </form>
         <div class="table-scroll"><table>
           <thead><tr><th scope="col">Game</th><th scope="col">Chart</th><th scope="col">Keys</th>
@@ -320,7 +381,8 @@ def page(title, content):
     return f"""<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} · ManiaHub</title><link rel="stylesheet" href="/style.css"></head>
+<title>{title} · ManiaHub</title><link rel="stylesheet" href="/style.css">
+<script src="/play-filters.js" defer></script></head>
 <body><header><div><a href="/">ManiaHub</a></div></header>
 <main>{content}</main></body></html>"""
 
@@ -330,6 +392,7 @@ def serve(args):
     with closing(connect(args.database)) as db:
         db.executescript((ROOT / "schema.sql").read_text())
     stylesheet = (ROOT / "style.css").read_bytes()
+    filters_script = (ROOT / "play-filters.js").read_bytes()
 
     class Handler(BaseHTTPRequestHandler):
         def send_content(self, status, body, content_type="text/html; charset=utf-8"):
@@ -337,7 +400,7 @@ def serve(args):
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; "
                              "base-uri 'none'; frame-ancestors 'none'")
             self.end_headers()
             if self.command != "HEAD":
@@ -348,6 +411,9 @@ def serve(args):
             path = request_url.path
             if path == "/style.css":
                 self.send_content(200, stylesheet, "text/css; charset=utf-8")
+                return
+            if path == "/play-filters.js":
+                self.send_content(200, filters_script, "text/javascript; charset=utf-8")
                 return
             with closing(connect(args.database)) as db, db:
                 db.execute("BEGIN")
@@ -376,7 +442,16 @@ def serve(args):
                         if metric not in METRICS:
                             metric = "pp"
                         plays = load_plays(db, slug)
-                        self.send_content(200, render_profile(profile, links, plays, selected, metric).encode())
+                        linked_stats = {}
+                        for snapshot in db.execute("""
+                            SELECT s.* FROM linked_profile_stats s
+                            JOIN profile_links l ON l.profile_slug = s.profile_slug
+                                AND l.provider = s.provider AND l.handle = s.handle
+                            WHERE s.profile_slug = ? ORDER BY s.mode
+                        """, (slug,)):
+                            linked_stats.setdefault(snapshot["provider"], []).append(snapshot)
+                        body = render_profile(profile, links, plays, selected, metric, linked_stats)
+                        self.send_content(200, body.encode())
                         return
             self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
 
@@ -399,6 +474,8 @@ def main():
     sync.add_argument("--limit", type=int, default=25)
     quaver = commands.add_parser("import-quaver")
     quaver.add_argument("--slug", required=True)
+    etterna = commands.add_parser("import-etterna")
+    etterna.add_argument("--slug", required=True)
     project = commands.add_parser("compare")
     project.add_argument("--beatmap-id", type=int, required=True)
     project.add_argument("--quaver-dll", type=Path)
@@ -415,10 +492,11 @@ def main():
             if args.osu_id < 1 or (args.quaver_id is not None and args.quaver_id < 1):
                 parser.error("Provider account IDs must be positive.")
             import_profile(args)
-        elif args.command == "import-quaver":
+        elif args.command in ("import-quaver", "import-etterna"):
             if not SLUG.fullmatch(args.slug):
                 parser.error("Use a lowercase profile slug.")
-            import_quaver(args)
+            importer = import_quaver if args.command == "import-quaver" else import_etterna
+            importer(args)
         elif args.command == "compare":
             with closing(connect(args.database)) as db:
                 db.executescript((ROOT / "schema.sql").read_text())

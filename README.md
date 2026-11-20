@@ -18,10 +18,14 @@ Open [the local profile](http://127.0.0.1:8000/u/zxuu). The importer stores
 official stats and best scores and attempts to cache a native 4K chart.
 The local web server reads SQLite without contacting game services.
 The best-plays table combines imported osu!mania and Quaver scores. Tick games
-to include and sort by highest PP, Quaver rating, or Etterna SSR. Plays without
+to include and sort by highest PP, Quaver rating, or Etterna SSR. Changes apply
+automatically. Plays without
 the selected metric appear last. Saved projections appear in the same row.
 Hover over a projected value to see the assumptions. Etterna score import is
 pending provider access.
+Quaver refreshes also save official 4K and 7K account stats. Use
+`python3 maniahub.py import-etterna --slug zxuu` to refresh public EtternaOnline
+account rating and rank when the linked profile is available.
 The bundled server is for local development.
 
 ## Calculate the first chart comparison

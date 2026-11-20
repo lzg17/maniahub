@@ -23,6 +23,15 @@ For each provider, test one public player and one representative 4K play. Record
 - The MinaCalc Rust and C ABI suites passed 16 upstream tests. Comparison with a published Etterna score remains open.
 - The pinned Quaver library build reports advisories for two transitive packages. Keep calculator execution local for this milestone and resolve the dependencies before exposing it on the public host.
 
+## Account stat cards
+
+- Quaver v2 `/user/5137` supplies official performance rating, global rank
+  and play count separately for 4K and 7K.
+- The current EtternaOnline API at `https://api.etternaonline.com/api/users/{username}`
+  supplies overall rating and global rank for public ranked accounts. It
+  returned HTTP 200 for a public leaderboard account and HTTP 404 for
+  `zxuu`. The importer preserves any prior snapshot on a failed request.
+
 ## Primary references
 
 - [osu! API v2](https://osu.ppy.sh/docs/index.html)

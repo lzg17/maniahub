@@ -16,6 +16,19 @@ CREATE TABLE IF NOT EXISTS profile_links (
     PRIMARY KEY (profile_slug, provider)
 );
 
+CREATE TABLE IF NOT EXISTS linked_profile_stats (
+    profile_slug TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    handle TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    rating REAL,
+    global_rank INTEGER,
+    play_count INTEGER,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, provider, mode),
+    FOREIGN KEY (profile_slug, provider) REFERENCES profile_links(profile_slug, provider) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS osu_scores (
     profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
     score_id INTEGER NOT NULL,
