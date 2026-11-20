@@ -90,6 +90,28 @@ CREATE TABLE IF NOT EXISTS quaver_score_charts (
     FOREIGN KEY (profile_slug, score_id) REFERENCES quaver_scores(profile_slug, score_id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS quaver_score_judgements (
+    profile_slug TEXT NOT NULL,
+    score_id INTEGER NOT NULL,
+    counts TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, score_id),
+    FOREIGN KEY (profile_slug, score_id) REFERENCES quaver_scores(profile_slug, score_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS score_recalculations (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('osu', 'quaver')),
+    score_id INTEGER NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('pp', 'quaver', 'etterna')),
+    chart_sha256 TEXT NOT NULL,
+    rate REAL NOT NULL,
+    input TEXT NOT NULL,
+    calculator_version TEXT NOT NULL,
+    rating REAL NOT NULL,
+    skillsets TEXT,
+    PRIMARY KEY (profile_slug, provider, score_id, target)
+);
+
 CREATE TABLE IF NOT EXISTS quaver_charts (
     map_md5 TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL,

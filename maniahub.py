@@ -28,8 +28,8 @@ from urllib.request import Request, urlopen
 from account_projections import account_estimates
 from accuracy import classic_accuracy, percent_text
 from comparisons import (
-    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
-    QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
+    OSU_VERSION, QUAVER_VERSION, VERSIONS, calculate, mania_notes, quaver_score_rate,
+    recalculate_score, run_quaver, score_rate,
 )
 from etterna_charts import MAX_SIMFILE_BATCH, index_songs, index_uploaded_batch
 from etterna_local import (
@@ -210,19 +210,26 @@ def import_profile(args):
 
 def project_osu_scores(db, slug, keys=None):
     scores = db.execute("""
-        SELECT beatmap_id, key_count, mods FROM osu_scores
-        WHERE profile_slug = ? AND key_count IN (4, 7) AND beatmap_id IS NOT NULL
-          AND (? IS NULL OR key_count = ?)
+        SELECT s.score_id, s.beatmap_id, s.key_count, s.mods, s.statistics, s.accuracy, a.percent
+        FROM osu_scores s LEFT JOIN native_score_accuracy a ON a.profile_slug = s.profile_slug
+            AND a.provider = 'osu' AND a.key_count = s.key_count AND a.score_key = CAST(s.score_id AS TEXT)
+        WHERE s.profile_slug = ? AND s.key_count IN (4, 7) AND s.beatmap_id IS NOT NULL
+          AND (? IS NULL OR s.key_count = ?)
     """, (slug, keys, keys)).fetchall()
     scenarios = {}
     for score in scores:
-        rate = score_rate(json.loads(score["mods"]))
-        if rate is not None:
-            scenarios.setdefault((score["beatmap_id"], score["key_count"]), set()).add(rate)
+        mods = json.loads(score["mods"])
+        rate = score_rate(mods)
+        classic = classic_accuracy(json.loads(score["statistics"]), mods)
+        accuracy = Decimal(classic[0]) / classic[1] if classic else source_goal(score)
+        if rate is not None and accuracy is not None:
+            scenarios.setdefault((score["beatmap_id"], score["key_count"]), []).append(
+                (score["score_id"], rate, accuracy)
+            )
 
     completed = 0
     next_download = monotonic() + 1.1
-    for (beatmap_id, keys), rates in scenarios.items():
+    for (beatmap_id, keys), plays in scenarios.items():
         chart = db.execute("SELECT * FROM osu_charts WHERE beatmap_id = ?", (beatmap_id,)).fetchone()
         if chart is None:
             try:
@@ -236,16 +243,21 @@ def project_osu_scores(db, slug, keys=None):
                 db.execute("INSERT OR IGNORE INTO osu_charts VALUES (?, ?, ?)",
                            (beatmap_id, sha256(content).hexdigest(), content))
             chart = db.execute("SELECT * FROM osu_charts WHERE beatmap_id = ?", (beatmap_id,)).fetchone()
-        for rate in sorted(rates):
+        @cache
+        def load_notes():
+            return mania_notes(chart["content"], keys)
+
+        for score_id, rate, accuracy in plays:
             for target in ("quaver", "etterna"):
                 try:
-                    project_chart(db, chart, keys, rate, target)
+                    recalculate_score(db, chart, keys, rate, "osu", slug, score_id, target,
+                                      accuracy, load_notes=load_notes)
                 except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                     print(f"Beatmap {beatmap_id}: {target} unavailable ({type(error).__name__}).",
                           file=sys.stderr)
                 else:
                     completed += 1
-    expected = 2 * sum(len(rates) for rates in scenarios.values())
+    expected = 2 * sum(len(plays) for plays in scenarios.values())
     print(f"Available projections: {completed}/{expected} across {len(scenarios)} charts.")
 
 
@@ -273,6 +285,7 @@ def import_quaver(args):
                 ))
         rows = {}
         scenarios = {}
+        judgements = {}
         display_accuracy = {}
         for mode, keys in ((1, 4), (2, 7)):
             for score in quaver_best_scores(quaver_id, mode):
@@ -281,6 +294,9 @@ def import_quaver(args):
                 chart = score.get("map") or {}
                 accuracy = score.get("accuracy")
                 score_id = score["id"]
+                counts = [score.get(f"count_{key}") for key in ("marvelous", "perfect", "great", "good", "okay", "miss")]
+                if all(type(value) is int and value >= 0 for value in counts) and not score.get("count_minehit"):
+                    judgements[score_id] = (args.slug, score_id, json.dumps(counts))
                 if accuracy is not None:
                     display_accuracy[score_id] = (
                         args.slug, "quaver", keys, str(score_id), percent_text(accuracy, fraction=False)
@@ -308,6 +324,7 @@ def import_quaver(args):
             db.execute("DELETE FROM quaver_scores WHERE profile_slug = ?", (args.slug,))
             db.executemany("INSERT INTO quaver_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows.values())
             db.executemany("INSERT INTO quaver_score_charts VALUES (?, ?, ?, ?)", scenarios.values())
+            db.executemany("INSERT INTO quaver_score_judgements VALUES (?, ?, ?)", judgements.values())
             db.execute("DELETE FROM native_score_accuracy WHERE profile_slug = ? AND provider = 'quaver'", (args.slug,))
             db.executemany("INSERT INTO native_score_accuracy VALUES (?, ?, ?, ?, ?)", display_accuracy.values())
         print(f"Imported Quaver account stats and {len(rows)} best plays at /u/{args.slug}.", flush=True)
@@ -333,16 +350,27 @@ def quaver_best_scores(quaver_id, mode):
         page += 1
 
 
+def source_goal(score):
+    if score["percent"] is not None:
+        return Decimal(score["percent"].removesuffix("%")) / 100
+    return Decimal(str(score["accuracy"])) if score["accuracy"] is not None else None
+
+
 def project_quaver_scores(db, slug, keys=None):
     scenarios = db.execute("""
-        SELECT DISTINCT s.map_id, s.key_count, src.map_md5, src.rate
+        SELECT s.map_id, s.key_count, src.map_md5, src.rate, s.score_id, s.accuracy, a.percent, j.counts
         FROM quaver_scores s JOIN quaver_score_charts src USING (profile_slug, score_id)
+        LEFT JOIN native_score_accuracy a ON a.profile_slug = s.profile_slug AND a.provider = 'quaver'
+            AND a.key_count = s.key_count AND a.score_key = CAST(s.score_id AS TEXT)
+        LEFT JOIN quaver_score_judgements j ON j.profile_slug = s.profile_slug AND j.score_id = s.score_id
         WHERE s.profile_slug = ? AND s.map_id IS NOT NULL AND src.rate IS NOT NULL
           AND (? IS NULL OR s.key_count = ?)
     """, (slug, keys, keys)).fetchall()
     completed = 0
     for scenario in scenarios:
-        map_id, keys, chart_md5, rate = scenario
+        map_id, keys, chart_md5, rate, score_id, *_ = scenario
+        accuracy = source_goal(scenario)
+        judgements = json.loads(scenario["counts"]) if scenario["counts"] is not None else None
         chart = db.execute("SELECT * FROM quaver_charts WHERE map_md5 = ?", (chart_md5,)).fetchone()
         if chart is None:
             try:
@@ -365,8 +393,11 @@ def project_quaver_scores(db, slug, keys=None):
             return parsed["notes"]
 
         for target in ("pp", "etterna"):
+            if (target == "pp" and judgements is None) or (target == "etterna" and accuracy is None):
+                continue
             try:
-                project_chart(db, chart, keys, rate, target, load_notes=load_notes, source="quaver")
+                recalculate_score(db, chart, keys, rate, "quaver", slug, score_id, target,
+                                  accuracy, load_notes=load_notes, judgements=judgements)
             except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Quaver map {map_id}: {target} unavailable ({type(error).__name__}).", file=sys.stderr)
             else:
@@ -425,37 +456,15 @@ def load_plays(db, slug, keys):
     source_accuracy = {(row["provider"], row["score_key"]): row["percent"] for row in db.execute("""
         SELECT provider, score_key, percent FROM native_score_accuracy WHERE profile_slug = ? AND key_count = ?
     """, (slug, keys))}
-    projections = {}
-    for projection in db.execute("""
-        SELECT DISTINCT chart.beatmap_id, p.target, p.rate, p.rating, ps.skillsets
-        FROM osu_scores s JOIN osu_charts chart ON s.beatmap_id = chart.beatmap_id
-        JOIN projections p ON chart.sha256 = p.chart_sha256
-        LEFT JOIN projection_skillsets ps ON ps.chart_sha256 = chart.sha256 AND ps.rate = p.rate
-            AND ps.calculator_version = p.calculator_version AND ps.conversion_version = p.conversion_version
-        WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
-          AND ((p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?)
-            OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
-    """, (slug, keys, CONVERSION_VERSION, QUAVER_VERSION, ETTERNA_VERSION)):
-        scenario = (projection["beatmap_id"], projection["rate"])
-        projections.setdefault(scenario, {})[projection["target"]] = projection
-
-    quaver_projections = {}
-    for projection in db.execute("""
-        SELECT s.score_id, p.target, p.rating, ps.skillsets
-        FROM quaver_scores s JOIN quaver_score_charts src USING (profile_slug, score_id)
-        JOIN quaver_charts chart ON chart.map_md5 = src.map_md5
-        JOIN quaver_projections p ON chart.sha256 = p.chart_sha256 AND src.rate = p.rate
-        LEFT JOIN projection_skillsets ps ON ps.chart_sha256 = chart.sha256 AND ps.rate = p.rate
-            AND ps.calculator_version = p.calculator_version AND ps.conversion_version = p.conversion_version
-        WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
-          AND ((p.target = 'pp' AND p.goal = 0.98 AND p.calculator_version = ?)
-            OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
-    """, (slug, keys, QUAVER_CONVERSION_VERSION, OSU_VERSION, ETTERNA_VERSION)):
-        quaver_projections.setdefault(projection["score_id"], {})[projection["target"]] = projection
+    recalculations = {}
+    for row in db.execute("SELECT * FROM score_recalculations WHERE profile_slug = ?", (slug,)):
+        if VERSIONS[row["target"]] == row["calculator_version"]:
+            address = (row["provider"], row["score_id"], row["chart_sha256"], row["rate"])
+            recalculations.setdefault(address, {})[row["target"]] = row
 
     plays = []
     for score in db.execute("""
-        SELECT s.*, layout.layout_sha256 FROM osu_scores s
+        SELECT s.*, layout.layout_sha256, chart.sha256 AS chart_sha256 FROM osu_scores s
         LEFT JOIN osu_charts chart ON chart.beatmap_id = s.beatmap_id
         LEFT JOIN chart_layouts layout ON layout.chart_sha256 = chart.sha256
         WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.position
@@ -465,11 +474,12 @@ def load_plays(db, slug, keys):
                          if isinstance(mod, dict) and isinstance(mod.get("acronym"), str))
         beatmap_id = score["beatmap_id"]
         rate = score_rate(raw_mods)
-        projected = projections.get((beatmap_id, rate), {})
+        projected = recalculations.get(("osu", score["score_id"], score["chart_sha256"], rate), {})
         plays.append({
             **dict(score), "game": "osu", "mods": mods, "projected": projected,
             "accuracy_text": source_accuracy.get(("osu", str(score["score_id"]))),
             "classic_accuracy": classic_accuracy(json.loads(score["statistics"]), raw_mods),
+            "estimate_details": projected,
             "rate": rate,
             "ratings": {"pp": score["pp"], **{target: row["rating"] for target, row in projected.items()}},
             "chart_identity": score["layout_sha256"] or ("osu", beatmap_id or score["score_id"]),
@@ -477,7 +487,7 @@ def load_plays(db, slug, keys):
             "url": f"{OSU}/beatmaps/{beatmap_id}" if beatmap_id else None,
         })
     for score in db.execute("""
-        SELECT s.*, src.rate, layout.layout_sha256 FROM quaver_scores s
+        SELECT s.*, src.rate, layout.layout_sha256, chart.sha256 AS chart_sha256 FROM quaver_scores s
         JOIN profile_links l ON l.profile_slug = s.profile_slug AND l.provider = 'quaver'
             AND l.handle = CAST(s.quaver_id AS TEXT)
         LEFT JOIN quaver_score_charts src ON src.profile_slug = s.profile_slug AND src.score_id = s.score_id
@@ -485,11 +495,12 @@ def load_plays(db, slug, keys):
         LEFT JOIN chart_layouts layout ON layout.chart_sha256 = chart.sha256
         WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.rating DESC, s.score_id
     """, (slug, keys)):
-        projected = quaver_projections.get(score["score_id"], {})
+        projected = recalculations.get(("quaver", score["score_id"], score["chart_sha256"], score["rate"]), {})
         speed = f"{score['rate']:.2f}×" if score["rate"] not in (None, 1.0) else ""
         plays.append({
             **dict(score), "game": "quaver", "mods": speed, "projected": projected,
             "accuracy_text": source_accuracy.get(("quaver", str(score["score_id"]))),
+            "estimate_details": projected,
             "ratings": {"quaver": score["rating"], **{target: row["rating"] for target, row in projected.items()}},
             "chart_identity": score["layout_sha256"] or ("quaver", score["map_id"] or score["score_id"]),
             "skillsets": projected_skillsets(projected), "url": None,
@@ -744,11 +755,14 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             displayed = "—" if value is None else f"{value:,.2f}"
             estimate = play.get("estimate_details", {}).get(column)
             if estimate:
-                basis = ("Replay tap timing with estimated hold outcomes" if estimate["basis"] == "replay"
-                         else "Estimated from Etterna judgements and Wife accuracy")
+                if "input" in estimate.keys():
+                    basis = ("Recorded Quaver judgement counts mapped by tier" if column == "pp"
+                             else f"Calculated with source accuracy {percent_text(json.loads(estimate['input']))}")
+                else:
+                    basis = {"replay": "Replay tap timing with estimated hold outcomes",
+                             "judgements": "Estimated from Etterna judgements and Wife accuracy",
+                             "source_accuracy": "Calculated with recorded Etterna Wife accuracy"}[estimate["basis"]]
                 tooltip = f' title="{basis}"'
-            elif column in play["projected"]:
-                tooltip = f' title="Chart scenario at {escape(ASSUMPTIONS[column])} · {play["rate"]:.2f}×"'
             if value is None:
                 reason = ("Etterna chart unavailable to this site." if play["game"] == "etterna"
                           and not play["chart_sha256"] else
@@ -1048,6 +1062,7 @@ def main():
     project.add_argument("--etterna", action="store_true")
     project.add_argument("--keys", type=int, choices=(4, 7), default=4)
     project.add_argument("--rate", type=float, default=1.0)
+    project.add_argument("--accuracy", type=Decimal, required=True)
     web = commands.add_parser("serve")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8000)
@@ -1091,6 +1106,8 @@ def main():
                 db.executescript((ROOT / "schema.sql").read_text())
                 refresh_projected_ranks(db, args.slug)
         elif args.command == "compare":
+            if not args.accuracy.is_finite() or not 0 <= args.accuracy <= 100:
+                parser.error("Accuracy must be a percentage between 0 and 100.")
             with closing(connect(args.database)) as db:
                 db.executescript((ROOT / "schema.sql").read_text())
                 calculate(db, args)

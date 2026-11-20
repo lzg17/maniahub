@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         calculator.n320(*n320).n300(*n300).n200(*n200).n100(*n100).n50(*n50).misses(*misses)
     } else {
-        calculator.accuracy(98.0)
+        return Err("Expected recorded mania judgement counts.".into());
     };
     let performance = calculator
         .checked_calculate()

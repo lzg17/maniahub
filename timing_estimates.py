@@ -4,7 +4,7 @@ from bisect import bisect_left
 from math import erf, floor, isfinite, nextafter
 
 
-MODEL_VERSION = "etterna-wife3-timing-v1"
+MODEL_VERSION = "etterna-score-inputs-v2"
 WINDOWS = (22.5, 45, 90, 135, 180)
 TARGETS = {
     "pp": ((16.1, 40.0, 73.0, 103.0, 127.0), (32, 30, 20, 10, 5, 0)),

@@ -15,14 +15,7 @@ from tempfile import TemporaryDirectory
 QUAVER_VERSION = "Quaver.API 14f39cc9331d025470aa153a96fa33c130fe8e15"
 ETTERNA_VERSION = "MinaCalc v527 / minacalc-rs 99a9d6a2995e57f9e134b2175aecc337fbb80efd"
 OSU_VERSION = "rosu-pp 4.0.1"
-CONVERSION_VERSION = "osu-native-4k-v1"
-QUAVER_CONVERSION_VERSION = "quaver-native-v1"
-ASSUMPTIONS = {
-    "quaver": "98.00% Quaver accuracy",
-    "etterna": "93.00% SSR score goal",
-    "pp": "98.00% osu!mania accuracy, lazer, OD 8",
-}
-TARGETS = {"quaver": (0.98, QUAVER_VERSION), "etterna": (0.93, ETTERNA_VERSION), "pp": (0.98, OSU_VERSION)}
+VERSIONS = {"quaver": QUAVER_VERSION, "etterna": ETTERNA_VERSION, "pp": OSU_VERSION}
 CALCULATORS = Path(__file__).resolve().parent / "data/calculators"
 SPEEDS = {"DT": 1.5, "NC": 1.5, "HT": 0.75, "DC": 0.75}
 COSMETIC_MODS = {"CL", "HD", "FI", "FL", "BL", "NF"}
@@ -119,20 +112,21 @@ def chart_layout(notes, keys):
     return sha256(json.dumps([keys, normalized], separators=(",", ":")).encode()).hexdigest()
 
 
-def run_quaver(content, extension, rate, dotnet=None, assembly=None):
+def run_quaver(content, extension, rate, dotnet=None, assembly=None, *, accuracy=None):
     bundled_dotnet = CALCULATORS / "dotnet/dotnet"
     dotnet = dotnet or os.getenv("MANIAHUB_DOTNET") or (bundled_dotnet if bundled_dotnet.is_file() else "dotnet")
     assembly = assembly or os.getenv("MANIAHUB_QUAVER_DLL") or CALCULATORS / "quaver/QuaverCalculator.dll"
     with TemporaryDirectory(prefix="maniahub-chart-") as directory:
         chart = Path(directory) / f"chart.{extension}"
         chart.write_bytes(content)
-        result = subprocess.run([dotnet, str(assembly), str(chart), "98", str(rate)],
+        percent = "0" if accuracy is None else str(accuracy * 100)
+        result = subprocess.run([dotnet, str(assembly), str(chart), percent, str(rate)],
                                 capture_output=True, text=True, timeout=30, check=True)
     return json.loads(result.stdout)
 
 
-def quaver_rating(content, notes, dotnet, assembly, rate):
-    output = run_quaver(content, "osu", rate, dotnet, assembly)
+def quaver_rating(content, notes, dotnet, assembly, rate, *, accuracy):
+    output = run_quaver(content, "osu", rate, dotnet, assembly, accuracy=accuracy)
     converted = sorted((tuple(note) for note in output["notes"]),
                        key=lambda note: (note[0], note[1]))
     if converted != notes:
@@ -157,7 +151,7 @@ def osu_chart_from_notes(notes, keys):
     return "\n".join(lines).encode()
 
 
-def osu_rating(notes, rate, keys, judgements=None):
+def osu_rating(notes, rate, keys, judgements):
     executable = os.getenv("MANIAHUB_OSU_CALCULATOR") or CALCULATORS / "maniahub-osu"
     with TemporaryDirectory(prefix="maniahub-chart-") as directory:
         chart = Path(directory) / "chart.osu"
@@ -165,15 +159,13 @@ def osu_rating(notes, rate, keys, judgements=None):
         if mania_notes(content, keys) != sorted((tuple(note) for note in notes), key=lambda note: note[:2]):
             raise ValueError("osu! conversion changed the chart's lane timing or hold ends.")
         chart.write_bytes(content)
-        command = [executable, str(chart), str(rate)]
-        if judgements is not None:
-            command.append(",".join(map(str, judgements)))
+        command = [executable, str(chart), str(rate), ",".join(map(str, judgements))]
         result = subprocess.run(command,
                                 capture_output=True, text=True, timeout=30, check=True)
     return float(result.stdout)
 
 
-def etterna_skillsets(notes, rate, keys):
+def etterna_skillsets(notes, rate, keys, accuracy):
     bindings = CALCULATORS / "mina"
     if bindings.is_dir():
         os.environ.setdefault("MINACALC_LIBRARY_PATH", str(bindings / "libminacalc_bindings.so"))
@@ -182,43 +174,38 @@ def etterna_skillsets(notes, rate, keys):
     from minacalc import MinaCalcError, calc_at_rate
 
     try:
-        return asdict(calc_at_rate(mina_rows(notes), rate=rate, goal=0.93, keys=keys, mode="ssr"))
+        return asdict(calc_at_rate(mina_rows(notes), rate=rate, goal=float(accuracy), keys=keys, mode="ssr"))
     except MinaCalcError as error:
         raise ValueError("MinaCalc could not evaluate this chart.") from error
 
 
-def project_chart(db, chart, keys, rate, target, *, dotnet=None, assembly=None, load_notes=None,
-                  source="osu"):
+def recalculate_score(db, chart, keys, rate, provider, slug, score_id, target, accuracy,
+                      *, load_notes, judgements=None):
     if sha256(chart["content"]).hexdigest() != chart["sha256"]:
         raise ValueError("The cached chart does not match its stored hash.")
-    goal, version = TARGETS[target]
-    table, conversion = {
-        "osu": ("projections", CONVERSION_VERSION),
-        "quaver": ("quaver_projections", QUAVER_CONVERSION_VERSION),
-    }[source]
-    params = (chart["sha256"], target, rate, goal, version, conversion)
-    saved = db.execute(f"""
-        SELECT rating FROM {table} WHERE chart_sha256 = ? AND target = ? AND rate = ?
-            AND goal = ? AND calculator_version = ? AND conversion_version = ?
-    """, params).fetchone()
+    if target == "pp" and judgements is None:
+        raise ValueError("Recorded judgement counts are required to calculate osu!mania PP.")
+    inputs = json.dumps(judgements if target == "pp" else str(accuracy))
+    version = VERSIONS[target]
+    address = (slug, provider, score_id, target, chart["sha256"], rate, inputs, version)
+    saved = db.execute("""
+        SELECT rating FROM score_recalculations
+        WHERE profile_slug = ? AND provider = ? AND score_id = ? AND target = ?
+            AND chart_sha256 = ? AND rate = ? AND input = ? AND calculator_version = ?
+    """, address).fetchone()
     layout = db.execute("SELECT 1 FROM chart_layouts WHERE chart_sha256 = ?", (chart["sha256"],)).fetchone()
-    skillset_key = (chart["sha256"], rate, version, conversion)
-    have_skillsets = target != "etterna" or db.execute("""
-        SELECT 1 FROM projection_skillsets WHERE chart_sha256 = ? AND rate = ?
-            AND calculator_version = ? AND conversion_version = ?
-    """, skillset_key).fetchone() is not None
-    if saved is not None and layout and have_skillsets:
+    if saved is not None and layout:
         return saved["rating"]
-    notes = load_notes() if load_notes is not None else mania_notes(chart["content"], keys)
+    notes = load_notes()
     skillsets = None
-    if saved is not None and have_skillsets:
-        value = saved["rating"]
-    elif target == "quaver":
-        value = quaver_rating(chart["content"], notes, dotnet, assembly, rate)
+    if target == "quaver":
+        value = quaver_rating(chart["content"], notes, None, None, rate, accuracy=accuracy)
     elif target == "pp":
-        value = osu_rating(notes, rate, keys)
+        if sum(judgements) != len(notes) + sum(note[2] is not None for note in notes):
+            raise ValueError("The recorded judgements do not match this chart.")
+        value = osu_rating(notes, rate, keys, judgements)
     else:
-        skillsets = etterna_skillsets(notes, rate, keys)
+        skillsets = etterna_skillsets(notes, rate, keys, accuracy)
         value = skillsets["overall"]
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"{target} returned an invalid rating.")
@@ -226,15 +213,8 @@ def project_chart(db, chart, keys, rate, target, *, dotnet=None, assembly=None, 
         if not layout:
             db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)",
                        (chart["sha256"], chart_layout(notes, keys)))
-        if skillsets is not None:
-            db.execute("INSERT OR REPLACE INTO projection_skillsets VALUES (?, ?, ?, ?, ?)",
-                       (*skillset_key, json.dumps(skillsets, allow_nan=False)))
-        db.execute(f"""
-            INSERT INTO {table} (chart_sha256, target, rate, goal, calculator_version,
-                                     conversion_version, rating)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT DO UPDATE SET rating = excluded.rating
-        """, (*params, value))
+        db.execute("INSERT OR REPLACE INTO score_recalculations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (*address, value, json.dumps(skillsets, allow_nan=False) if skillsets is not None else None))
     return value
 
 
@@ -245,7 +225,9 @@ def calculate(db, args):
     chart = db.execute("SELECT * FROM osu_charts WHERE beatmap_id = ?", (args.beatmap_id,)).fetchone()
     if chart is None:
         raise ValueError("Import a profile with this native 4K or 7K chart first.")
+    notes = mania_notes(chart["content"], args.keys)
     for target in targets:
-        value = project_chart(db, chart, args.keys, args.rate, target,
-                              dotnet=args.dotnet, assembly=args.quaver_dll)
-        print(f"{target}: {value:.2f} at {ASSUMPTIONS[target]} and {args.rate:.2f}x")
+        value = (quaver_rating(chart["content"], notes, args.dotnet, args.quaver_dll, args.rate,
+                               accuracy=args.accuracy / 100) if target == "quaver"
+                 else etterna_skillsets(notes, args.rate, args.keys, args.accuracy / 100)["overall"])
+        print(f"{target}: {value:.2f} at {args.accuracy}% and {args.rate:.2f}x")

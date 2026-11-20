@@ -1,6 +1,11 @@
 import unittest
+from contextlib import closing
+from decimal import Decimal
+from hashlib import sha256
+from unittest.mock import patch
 
-from comparisons import mania_notes, mina_rows, osu_chart_from_notes, quaver_score_rate, score_rate
+from comparisons import mania_notes, mina_rows, osu_chart_from_notes, quaver_score_rate, recalculate_score, score_rate
+from maniahub import ROOT, connect
 
 
 HEADER = b"""osu file format v14
@@ -40,3 +45,21 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(quaver_score_rate(1 << 33), 1.05)
         self.assertEqual(quaver_score_rate((1 << 26) | 1), 0.75)
         self.assertIsNone(quaver_score_rate(1 << 22))
+
+    @patch("comparisons.quaver_rating")
+    def test_recalculation_uses_each_scores_unrounded_accuracy_on_the_same_chart(self, rating):
+        content = HEADER + b"64,192,400,1,0"
+        chart = {"content": content, "sha256": sha256(content).hexdigest()}
+        rating.side_effect = lambda *args, accuracy: float(accuracy) * 25
+        accuracies = [Decimal("0.885190322083526"), Decimal("0.933174")]
+        with closing(connect(":memory:")) as db:
+            db.executescript((ROOT / "schema.sql").read_text())
+            with db:
+                db.execute("INSERT INTO profiles VALUES ('sample', 1, 'sample', NULL, NULL, '')")
+            results = [
+                recalculate_score(db, chart, 4, 1.0, "osu", "sample", score_id, "quaver", accuracy,
+                                  load_notes=lambda: mania_notes(content))
+                for score_id, accuracy in enumerate(accuracies, 1)
+            ]
+        self.assertEqual([call.kwargs["accuracy"] for call in rating.call_args_list], accuracies)
+        self.assertLess(results[0], results[1])

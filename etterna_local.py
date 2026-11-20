@@ -1,6 +1,7 @@
 """Import selected score fields from a local Etterna profile."""
 
 from datetime import datetime, timezone
+from decimal import Decimal
 import gzip
 from hashlib import sha256
 import json
@@ -13,7 +14,7 @@ from xml.etree import ElementTree
 
 from accuracy import percent_text
 from comparisons import OSU_VERSION, QUAVER_VERSION, chart_layout, mania_notes, osu_rating, quaver_rating
-from timing_estimates import MODEL_VERSION, TARGETS, replay_judgements, target_histograms
+from timing_estimates import MODEL_VERSION, replay_judgements, target_histograms
 
 
 MAX_PROFILE_SIZE = 64 * 1024 * 1024
@@ -229,10 +230,12 @@ def save_pairing(db, slug, keys, chart_key, chart):
 
 def recalculate_local_charts(db, slug, keys):
     scenarios = db.execute("""
-        SELECT s.score_key, s.rate, c.sha256, i.evidence, r.judgements
+        SELECT s.score_key, s.rate, c.sha256, i.evidence, r.judgements, s.accuracy, a.percent
         FROM etterna_scores s JOIN etterna_chart_files c ON c.sha256 = s.chart_sha256
-        JOIN etterna_score_inputs i USING (profile_slug, key_count, score_key)
+        LEFT JOIN etterna_score_inputs i USING (profile_slug, key_count, score_key)
         LEFT JOIN etterna_replay_taps r ON r.profile_slug = s.profile_slug AND r.score_key = s.score_key
+        LEFT JOIN native_score_accuracy a ON a.profile_slug = s.profile_slug AND a.key_count = s.key_count
+            AND a.provider = 'etterna' AND a.score_key = s.score_key
         WHERE s.profile_slug = ? AND s.key_count = ?
     """, (slug, keys)).fetchall()
     projected = 0
@@ -241,35 +244,35 @@ def recalculate_local_charts(db, slug, keys):
         content = db.execute("SELECT content FROM etterna_chart_files WHERE sha256 = ?", (digest,)).fetchone()[0]
         return content, mania_notes(content, keys)
 
-    @cache
-    def quaver_difficulty(digest, rate):
-        content, notes = chart_notes(digest)
-        return quaver_rating(content, notes, None, None, rate)
-
-    for key, rate, digest, raw, replay in scenarios:
+    for key, rate, digest, raw, replay, accuracy, percent in scenarios:
         if not 0.5 <= rate <= 2:
             continue
-        evidence = json.loads(raw)
+        evidence = json.loads(raw) if raw else None
         replay = json.loads(replay) if replay else None
-        exact = replay and replay["evidence"] == evidence
         try:
-            _, notes = chart_notes(digest)
-            histograms = target_histograms(evidence, len(notes), sum(end is not None for _, _, end in notes),
-                                           replay["counts"] if exact else None)
+            content, notes = chart_notes(digest)
         except (OSError, ValueError):
             continue
         with db:
             db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)", (digest, chart_layout(notes, keys)))
         for target in ("pp", "quaver"):
             try:
-                mixes = histograms[target]
                 if target == "pp":
-                    values = [osu_rating(notes, rate, keys, mix) for mix in mixes]
+                    if evidence is None:
+                        continue
+                    exact = replay and replay["evidence"] == evidence
+                    histograms = target_histograms(
+                        evidence, len(notes), sum(end is not None for _, _, end in notes),
+                        replay["counts"] if exact else None,
+                    )
+                    values = [osu_rating(notes, rate, keys, mix) for mix in histograms["pp"]]
+                    basis = "replay" if exact else "judgements"
                 else:
-                    difficulty = quaver_difficulty(digest, rate)
-                    weights = TARGETS["quaver"][1]
-                    values = [difficulty * (max(0, sum(n * w for n, w in zip(mix, weights)) / sum(mix)) / 98) ** 6
-                              for mix in mixes]
+                    if accuracy is None:
+                        continue
+                    goal = Decimal(percent.removesuffix("%")) / 100 if percent else Decimal(str(accuracy))
+                    values = [quaver_rating(content, notes, None, None, rate, accuracy=goal)]
+                    basis = "source_accuracy"
                 if not all(math.isfinite(value) and value >= 0 for value in values):
                     raise ValueError("Invalid projected rating.")
             except (ImportError, OSError, ValueError, subprocess.SubprocessError):
@@ -280,7 +283,7 @@ def recalculate_local_charts(db, slug, keys):
                         INSERT OR REPLACE INTO etterna_score_estimates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                                (slug, keys, key, target, digest, min(values), max(values),
-                                "replay" if exact else "judgements", MODEL_VERSION,
+                                basis, MODEL_VERSION,
                                 OSU_VERSION if target == "pp" else QUAVER_VERSION))
                 projected += 1
     return projected, 2 * len(scenarios)

@@ -19,10 +19,11 @@ shows the selected key mode. In the local preview, after importing your
 Etterna save, choose your **Etterna Songs folder** from the Etterna card.
 ManiaHub matches native charts and fills in the other ratings automatically.
 
-For Etterna projections, use **Update Etterna save** to import judgement
-counts. Add the **ReplaysV2** folder for estimates based on recorded tap
-timing. Chart-only scenarios are shown as such on hover and do not enter
-the projected account totals.
+Cross-game calculations use the chart, recorded play rate, and score inputs.
+Quaver ratings and Etterna SSR use the recorded source accuracy. osu!mania
+PP uses judgement counts. For Etterna plays, use **Update Etterna save** to
+import counts and add your **ReplaysV2** folder for estimates based on
+recorded tap timing.
 
 ## Hosting
 

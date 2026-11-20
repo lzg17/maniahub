@@ -105,8 +105,7 @@ a version that only accepted chart and rate.
 
 The cards estimate performance for the selected key mode using native
 ratings and score-based estimates, independent of the plays table's source
-filters. They use the midpoint of each score range for aggregation. osu! and
-Quaver use 0.95 weighting with the best value per known chart layout.
+filters. osu! and Quaver use 0.95 weighting with the best value per known chart layout.
 Where a native baseline is available, the estimate adds the change in
 weighted rating from the imported pool to the official total. This estimates
 the effect of adding plays while retaining the contribution from history
@@ -114,10 +113,8 @@ outside the import. Etterna aggregates each of the seven skillsets and
 averages them, using up to two rated plays at distinct rates per chart.
 
 Score-based projections are treated as eligible hypothetical plays.
-Fixed-accuracy chart scenarios stay in the plays table and are excluded
-from the account estimates. The estimates
-depend on the imported score coverage, converted accuracy assumptions,
-and which chart layouts can be matched. `refresh-ranks` samples public
+The estimates depend on imported score coverage, the basis for each
+cross-game value, and which chart layouts can be matched. `refresh-ranks` samples public
 leaderboard pages, records the observed rank or range, and leaves scores
 on the host. It uses osu!mania and Quaver's mode-specific leaderboards and
 Etterna's 4K leaderboard. For osu!mania placements outside the global
@@ -128,12 +125,13 @@ The bundled server is for local development.
 ## Configure automatic chart comparisons
 
 The import commands calculate projections after saving the native scores.
-They reuse completed calculations by chart hash, rate, target assumptions,
-and calculator version. Quaver rates a passed play at 98.00% Quaver accuracy.
-MinaCalc v527 receives tap and hold starts as chord masks and evaluates a
-93.00% SSR score goal. Quaver-to-osu! uses rosu-pp, lazer scoring, OD 8, and
-a 98.00% target accuracy. These projections use the play's speed mod when
-supported. Plays with unsupported chart-changing mods retain their native
+They reuse completed osu!mania and Quaver source calculations by score,
+chart hash, rate, recorded inputs, and calculator version. Quaver and
+MinaCalc receive the recorded source accuracy. MinaCalc v527 receives tap
+and hold starts as chord masks. Quaver-to-osu! uses rosu-pp with lazer
+scoring and OD 8. It maps the six recorded Quaver judgement counts by tier
+and requires their total to match the converted chart. These calculations
+use the play's speed mod when supported. Plays with unsupported chart-changing mods retain their native
 rating. Quaver chart downloads must match the score's map hash.
 
 Use .NET 8 with [Quaver.API](https://github.com/Quaver/Quaver.API) checked out
