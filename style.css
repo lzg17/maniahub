@@ -105,3 +105,23 @@ th[aria-sort] { color: #edf2fb; }
   background: #242d3e;
 }
 .table-scroll td[colspan] { text-align: left; }
+
+.comparison-form {
+  display: grid;
+  gap: .85rem;
+  max-width: 32rem;
+  margin: 1.25rem 0;
+}
+.comparison-form label { display: grid; gap: .35rem; }
+.comparison-form input { width: 100%; }
+.save-picker { display: block; margin-top: .85rem; }
+.comparison-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+  padding: 1rem;
+}
+.comparison-controls fieldset { display: flex; flex-wrap: wrap; gap: .65rem; border: 0; margin: 0; padding: 0; }
+.comparison-controls fieldset legend { padding: 0; margin-bottom: .25rem; }
+.comparison-controls > label:last-child { margin-left: auto; }

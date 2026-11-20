@@ -1,0 +1,38 @@
+<script src="/private-comparison.js" defer></script>
+<h1>Compare your plays</h1>
+<p>Enter a username or profile link for any game. Results are kept in this tab.</p>
+<form id="comparison-form" method="post" action="/compare" class="comparison-form" autocomplete="off">
+  <label>osu!mania <input name="osu" maxlength="256"></label>
+  <label>Quaver <input name="quaver" maxlength="256"></label>
+  <label>Etterna <input name="etterna" maxlength="256"></label>
+  <div><button type="submit">Compare</button> <button type="reset">Clear</button></div>
+</form>
+<p id="comparison-status" role="status"></p>
+<section class="game etterna">
+  <h2>Private Etterna save</h2>
+  <p>Open an Etterna save from your device to view its native scores in the table.</p>
+  <label>Key mode <select id="save-mode"><option value="4">4K</option><option value="7">7K</option></select></label>
+  <label class="save-picker">Etterna save <input id="etterna-save" type="file" accept=".xml,.gz"></label>
+  <p id="save-status" role="status"></p>
+</section>
+<section id="comparison-results" hidden>
+  <div class="games" id="comparison-stats"></div>
+  <section class="plays">
+    <div class="comparison-controls">
+      <label>Key mode <select id="comparison-mode"><option value="4">4K</option><option value="7">7K</option></select></label>
+      <fieldset id="games-filter"><legend>Games</legend>
+        <label><input type="checkbox" value="osu" checked> osu!mania</label>
+        <label><input type="checkbox" value="quaver" checked> Quaver</label>
+        <label><input type="checkbox" value="etterna" checked> Etterna</label>
+      </fieldset>
+      <label>Sort <select id="comparison-sort"><option value="pp">PP</option><option value="quaver">Quaver rating</option><option value="etterna">Etterna SSR</option></select></label>
+    </div>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Game</th><th>Chart</th><th>Mods / rate</th><th>Accuracy</th><th>PP</th><th>Quaver rating</th><th>Etterna SSR</th></tr></thead>
+        <tbody id="comparison-plays"></tbody>
+      </table>
+    </div>
+    <p id="comparison-empty" hidden>No plays for this selection.</p>
+  </section>
+</section>

@@ -1,7 +1,7 @@
 """Import public osu!mania stats and serve cached hub profiles."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from functools import cache
@@ -20,9 +20,10 @@ import sqlite3
 import subprocess
 import sys
 from threading import Lock
+from types import SimpleNamespace
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from account_projections import account_estimates
@@ -55,6 +56,17 @@ def connect(database):
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     return db
+
+
+@contextmanager
+def import_connection(args):
+    if getattr(args, "connection", None) is not None:
+        yield args.connection
+        return
+    args.database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(args.database)) as db:
+        db.executescript((ROOT / "schema.sql").read_text())
+        yield db
 
 
 def credentials():
@@ -170,9 +182,7 @@ def import_profile(args):
             score.get("ended_at") or score.get("created_at"),
         ))
 
-    args.database.parent.mkdir(parents=True, exist_ok=True)
-    with closing(connect(args.database)) as db:
-        db.executescript((ROOT / "schema.sql").read_text())
+    with import_connection(args) as db:
         with db:
             db.execute("""
                 INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?)
@@ -204,7 +214,8 @@ def import_profile(args):
                         INSERT INTO profile_links VALUES (?, ?, ?)
                         ON CONFLICT(profile_slug, provider) DO UPDATE SET handle = excluded.handle
                     """, (args.slug, provider, str(handle)))
-        print(f"Imported {profile['username']} and {len(rows)} mania scores at /u/{args.slug}.", flush=True)
+        if not getattr(args, "connection", None):
+            print(f"Imported {profile['username']} and {len(rows)} mania scores at /u/{args.slug}.", flush=True)
         project_osu_scores(db, args.slug)
 
 
@@ -262,8 +273,7 @@ def project_osu_scores(db, slug, keys=None):
 
 
 def import_quaver(args):
-    with closing(connect(args.database)) as db:
-        db.executescript((ROOT / "schema.sql").read_text())
+    with import_connection(args) as db:
         link = db.execute("""
             SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'quaver'
         """, (args.slug,)).fetchone()
@@ -406,8 +416,7 @@ def project_quaver_scores(db, slug, keys=None):
 
 
 def import_etterna(args):
-    with closing(connect(args.database)) as db:
-        db.executescript((ROOT / "schema.sql").read_text())
+    with import_connection(args) as db:
         if args.local_profile:
             rows, projected = import_local_profile(
                 db, args.slug, args.keys, read_profile(args.local_profile), args.charts_dir
@@ -833,6 +842,105 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
       </section>""")
 
 
+PROFILE_PATHS = {
+    "osu": ("osu.ppy.sh", r"/(?:users|u)/([^/]+)(?:/mania)?/?"),
+    "quaver": ("quavergame.com", r"/user/([^/]+)/?"),
+    "etterna": ("etternaonline.com", r"/users/([^/]+)/?"),
+}
+
+
+def comparison_handle(game, value):
+    if not isinstance(value, str):
+        raise ValueError("Expected a username or profile URL.")
+    value = value.strip()
+    if "://" in value:
+        url = urlsplit(value)
+        host, pattern = PROFILE_PATHS[game]
+        match = re.fullmatch(pattern, url.path)
+        if url.scheme != "https" or url.netloc.casefold() != host or not match:
+            raise ValueError("Unknown profile URL.")
+        value = unquote(match[1])
+    if value and (len(value) > 80 or value in (".", "..") or re.search(r"[/\\?#%\x00-\x1f\x7f]", value)):
+        raise ValueError("Invalid account name.")
+    return value
+
+
+def comparison_accuracy(play):
+    if classic := play.get("classic_accuracy"):
+        numerator, denominator = classic
+        return float(Decimal(numerator) / denominator * 100)
+    if source := play.get("accuracy_text"):
+        return float(source.removesuffix("%"))
+    return play["accuracy"] * 100 if play["accuracy"] is not None else None
+
+
+def private_comparison(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Expected profile inputs.")
+    handles = {game: comparison_handle(game, payload.get(game, "")) for game in GAMES}
+    if not any(handles.values()):
+        raise ValueError("Enter at least one profile.")
+    slug = "comparison"
+    errors = {}
+    with closing(connect(":memory:")) as db:
+        db.execute("PRAGMA temp_store = MEMORY")
+        db.executescript((ROOT / "schema.sql").read_text())
+        with db:
+            db.execute("INSERT INTO profiles VALUES (?, 0, '', NULL, NULL, '')", (slug,))
+        args = SimpleNamespace(connection=db, slug=slug, limit=None, quaver_id=None, etterna=None,
+                               local_profile=None)
+        for game, handle in handles.items():
+            if not handle:
+                continue
+            try:
+                token = quote(handle, safe="")
+                if game == "osu":
+                    if handle.isascii() and handle.isdecimal() and len(handle) <= 18:
+                        args.osu_id = int(handle)
+                    else:
+                        user = json.loads(request(f"/api/v2/users/@{token}/mania", token=osu_token()))
+                        args.osu_id = user["id"]
+                    with db:
+                        db.execute("UPDATE profiles SET osu_id = ? WHERE slug = ?", (args.osu_id, slug))
+                    import_profile(args)
+                elif game == "quaver":
+                    if handle.isascii() and handle.isdecimal():
+                        quaver_id = int(handle)
+                    else:
+                        matches = json.loads(request(f"/v2/user/search/{token}", origin=QUAVER))["users"]
+                        quaver_id = next((user["id"] for user in matches
+                                          if user["username"].casefold() == handle.casefold()), None)
+                        if quaver_id is None:
+                            raise ValueError("Quaver username was not found.")
+                    with db:
+                        db.execute("INSERT INTO profile_links VALUES (?, ?, ?)", (slug, game, str(quaver_id)))
+                    import_quaver(args)
+                else:
+                    with db:
+                        db.execute("INSERT INTO profile_links VALUES (?, ?, ?)", (slug, game, handle))
+                    import_etterna(args)
+            except (URLError, OSError, ValueError, KeyError, TypeError):
+                errors[game] = ("Public Etterna stats are unavailable. You can open your local save below."
+                                if game == "etterna" else f"Could not load the {GAMES[game]} profile.")
+        modes = {}
+        for keys in (4, 7):
+            plays = load_plays(db, slug, keys)
+            _, _, official = profile_stats(db, slug, keys)
+            modes[keys] = {
+                "official": official,
+                "projected": {game: value[0] for game, value in account_estimates(plays, official).items()},
+                "plays": [{
+                    "game": play["game"],
+                    "title": play.get("title") or play.get("song") or "Unknown chart",
+                    "difficulty": play.get("difficulty"),
+                    "accuracy": comparison_accuracy(play),
+                    "mods": play["mods"],
+                    "ratings": play["ratings"],
+                } for play in plays],
+            }
+    return {"modes": modes, "errors": errors}
+
+
 def page(title, content):
     return f"""<!doctype html>
 <html lang="en">
@@ -844,13 +952,14 @@ def page(title, content):
 
 
 def serve(args):
-    args.database.parent.mkdir(parents=True, exist_ok=True)
-    with closing(connect(args.database)) as db:
-        db.executescript((ROOT / "schema.sql").read_text())
+    if not args.private:
+        with import_connection(args):
+            pass
+    private_home = (ROOT / "private-comparison.html").read_text() if args.private else None
     assets = {
         "/style.css": ((ROOT / "style.css").read_bytes(), "text/css; charset=utf-8"),
         **{f"/{name}": ((ROOT / name).read_bytes(), "text/javascript; charset=utf-8")
-           for name in ("play-filters.js", "etterna-upload.js")},
+           for name in ("play-filters.js", "etterna-upload.js", "private-comparison.js")},
     }
     upload_token = token_urlsafe(32)
     refresh_lock = Lock()
@@ -877,8 +986,12 @@ def serve(args):
             if self.command != "HEAD":
                 self.wfile.write(body)
 
+        def log_message(self, format, *values):
+            if not args.private:
+                super().log_message(format, *values)
+
         def upload_allowed(self):
-            if args.disable_local_import or not all(loopback(host) for host in (
+            if args.private or args.disable_local_import or not all(loopback(host) for host in (
                 self.server.server_address[0], self.client_address[0],
             )):
                 return False
@@ -891,6 +1004,29 @@ def serve(args):
             self.send_content(status, json.dumps(payload).encode(), "application/json")
 
         def do_POST(self):
+            if args.private:
+                if self.path != "/compare":
+                    self.send_json(404, {"error": "Page unavailable."})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = 0
+                if not 0 < length <= 4096 or self.headers.get_content_type() != "application/json":
+                    self.send_json(400, {"error": "Choose a valid profile to compare."})
+                    return
+                if not refresh_lock.acquire(blocking=False):
+                    self.send_json(429, {"error": "A comparison is running. Try again shortly."})
+                    return
+                try:
+                    result = private_comparison(json.loads(self.rfile.read(length)))
+                except (UnicodeError, ValueError, TypeError):
+                    self.send_json(400, {"error": "Enter a valid username or profile link."})
+                else:
+                    self.send_json(200, result)
+                finally:
+                    refresh_lock.release()
+                return
             target = urlsplit(self.path)
             match = re.fullmatch(
                 r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|etterna-songs|etterna-replay|recalculate)", target.path
@@ -970,6 +1106,11 @@ def serve(args):
             if path in assets:
                 self.send_content(200, *assets[path])
                 return
+            if args.private:
+                body = (page("Compare plays", private_home) if path == "/"
+                        else page("Page unavailable", "<h1>Page unavailable</h1>"))
+                self.send_content(200 if path == "/" else 404, body.encode())
+                return
             with closing(connect(args.database)) as db, db:
                 db.execute("BEGIN")
                 if path == "/":
@@ -1029,6 +1170,8 @@ def serve(args):
 
         do_HEAD = do_GET
 
+    if args.private:
+        Handler.timeout = 15
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         print(f"http://{args.host}:{server.server_port}", flush=True)
         server.serve_forever()
@@ -1068,6 +1211,7 @@ def main():
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8000)
     web.add_argument("--disable-local-import", action="store_true")
+    web.add_argument("--private", action="store_true", help="Serve stateless comparisons instead of saved profiles.")
     web.add_argument("--etterna-charts-dir", type=Path, default=ETTERNA_LIBRARY)
     args = parser.parse_args()
     try:
