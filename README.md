@@ -19,8 +19,9 @@ official stats and best scores and attempts to cache a native 4K chart.
 The local web server reads SQLite without contacting game services.
 The best-plays table combines imported osu!mania and Quaver scores. Tick games
 to include and sort by highest PP, Quaver rating, or Etterna SSR. Plays without
-the selected metric appear last. Saved projections appear in the same row
-with their target assumptions. Etterna score import is pending provider access.
+the selected metric appear last. Saved projections appear in the same row.
+Hover over a projected value to see the assumptions. Etterna score import is
+pending provider access.
 The bundled server is for local development.
 
 ## Calculate the first chart comparison

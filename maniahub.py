@@ -277,10 +277,10 @@ def render_profile(profile, links, plays, selected, metric):
         metrics = []
         for column in METRICS:
             value = play["ratings"].get(column)
-            detail = ""
+            tooltip = ""
             if column in play["projected"]:
-                detail = f"<span>Projected at {escape(ASSUMPTIONS[column])} · 1.00×</span>"
-            metrics.append(f"<td>{value:,.2f}{detail}</td>" if value is not None else "<td>—</td>")
+                tooltip = f' title="Projected at {escape(ASSUMPTIONS[column])} · 1.00×"'
+            metrics.append(f"<td{tooltip}>{value:,.2f}</td>" if value is not None else "<td>—</td>")
         rows.append(f'<tr><td>{GAMES[play["game"]]}</td><td>{title}<span>{difficulty}</span></td>'
                     f'<td>{keys}</td><td>{escape(play["mods"]) or "—"}</td><td>{accuracy}</td>'
                     f'{"".join(metrics)}</tr>')

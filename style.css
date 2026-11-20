@@ -82,5 +82,4 @@ th[aria-sort] { color: #edf2fb; }
 }
 .play-filters select { appearance: none; }
 .play-filters button { cursor: pointer; }
-.table-scroll td:nth-last-child(-n+3) span { min-width: 8rem; }
 .table-scroll td[colspan] { text-align: left; }
