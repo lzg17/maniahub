@@ -14,7 +14,7 @@ import sqlite3
 import subprocess
 import sys
 from urllib.error import URLError
-from urllib.parse import quote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from comparisons import (
@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parent
 OSU = "https://osu.ppy.sh"
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 MAX_RESPONSE = 4 * 1024 * 1024
+GAMES = {"osu": "osu!mania", "quaver": "Quaver", "etterna": "Etterna"}
+METRICS = {"pp": "PP", "quaver": "Quaver rating", "etterna": "Etterna SSR"}
 
 
 def connect(database):
@@ -155,7 +157,94 @@ def import_profile(args):
         print(f"Verified and cached native 4K beatmap {chart_id}.")
 
 
-def render_profile(profile, links, scores, projections):
+def import_quaver(args):
+    with closing(connect(args.database)) as db:
+        db.executescript((ROOT / "schema.sql").read_text())
+        link = db.execute("""
+            SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'quaver'
+        """, (args.slug,)).fetchone()
+        if link is None:
+            raise ValueError("Link a Quaver account to this profile before importing its plays.")
+        quaver_id = int(link["handle"])
+        rows = {}
+        for mode, keys in ((1, 4), (2, 7)):
+            url = f"https://api.quavergame.com/v2/user/{quaver_id}/scores/{mode}/best"
+            req = Request(url, headers={"User-Agent": "Maniahub/0.1", "Accept": "application/json"})
+            with urlopen(req, timeout=15) as response:
+                content = response.read(MAX_RESPONSE + 1)
+            if len(content) > MAX_RESPONSE:
+                raise ValueError("Quaver response exceeded the size limit.")
+            scores = json.loads(content)["scores"]
+            if not isinstance(scores, list):
+                raise ValueError("Unexpected Quaver score response.")
+            for score in scores:
+                if score["user_id"] != quaver_id or score["mode"] != mode or score["failed"]:
+                    continue
+                chart = score.get("map") or {}
+                accuracy = score.get("accuracy")
+                score_id = score["id"]
+                rows[score_id] = (
+                    args.slug, quaver_id, score_id, chart.get("id"), chart.get("title"),
+                    chart.get("difficulty_name"), keys, None if accuracy is None else accuracy / 100,
+                    score.get("performance_rating"),
+                )
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("""
+                SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'quaver'
+            """, (args.slug,)).fetchone()
+            if current is None or current["handle"] != link["handle"]:
+                raise ValueError("The linked Quaver account changed during the import.")
+            db.execute("DELETE FROM quaver_scores WHERE profile_slug = ?", (args.slug,))
+            db.executemany("INSERT INTO quaver_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows.values())
+    print(f"Imported {len(rows)} Quaver best plays at /u/{args.slug}.")
+
+
+def sort_plays(plays, metric):
+    def key(play):
+        value = play["ratings"].get(metric)
+        return (value is None, -value if value is not None else 0)
+
+    return sorted(plays, key=key)
+
+
+def load_plays(db, slug):
+    projections = {}
+    for projection in db.execute("""
+        SELECT DISTINCT chart.beatmap_id, p.target, p.rating
+        FROM osu_scores s JOIN osu_charts chart ON s.beatmap_id = chart.beatmap_id
+        JOIN projections p ON chart.sha256 = p.chart_sha256
+        WHERE s.profile_slug = ? AND p.rate = 1.0 AND p.conversion_version = ?
+          AND ((p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?)
+            OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
+    """, (slug, CONVERSION_VERSION, QUAVER_VERSION, ETTERNA_VERSION)):
+        projections.setdefault(projection["beatmap_id"], {})[projection["target"]] = projection["rating"]
+
+    plays = []
+    for score in db.execute("SELECT * FROM osu_scores WHERE profile_slug = ? ORDER BY position", (slug,)):
+        mods = ", ".join(mod["acronym"] for mod in json.loads(score["mods"])
+                         if isinstance(mod, dict) and isinstance(mod.get("acronym"), str))
+        beatmap_id = score["beatmap_id"]
+        projected = projections.get(beatmap_id, {}) if mods in ("", "CL") else {}
+        plays.append({
+            **dict(score), "game": "osu", "mods": mods, "projected": projected,
+            "ratings": {"pp": score["pp"], **projected},
+            "url": f"{OSU}/beatmaps/{beatmap_id}" if beatmap_id else None,
+        })
+    for score in db.execute("""
+        SELECT s.* FROM quaver_scores s
+        JOIN profile_links l ON l.profile_slug = s.profile_slug AND l.provider = 'quaver'
+            AND l.handle = CAST(s.quaver_id AS TEXT)
+        WHERE s.profile_slug = ? ORDER BY s.rating DESC, s.score_id
+    """, (slug,)):
+        plays.append({
+            **dict(score), "game": "quaver", "mods": "", "projected": {},
+            "ratings": {"quaver": score["rating"]}, "url": None,
+        })
+    return plays
+
+
+def render_profile(profile, links, plays, selected, metric):
     name = escape(profile["username"])
     pp = f"{profile['pp']:,.2f}" if profile["pp"] is not None else "Unavailable"
     rank = f"#{profile['global_rank']:,}" if profile["global_rank"] is not None else "Unavailable"
@@ -178,43 +267,50 @@ def render_profile(profile, links, scores, projections):
                      f'<p>{status}</p>{detail}</article>')
 
     rows = []
-    for score in scores:
-        title = escape(score["title"] or "Untitled beatmap")
-        if score["beatmap_id"]:
-            title = f'<a href="{OSU}/beatmaps/{score["beatmap_id"]}">{title}</a>'
-        difficulty = escape(score["difficulty"] or "")
-        keys = f"{score['key_count']:g}K" if score["key_count"] else "—"
-        accuracy = f"{score['accuracy']:.2%}" if score["accuracy"] is not None else "—"
-        score_pp = f"{score['pp']:,.2f}" if score["pp"] is not None else "—"
-        mods = ", ".join(mod["acronym"] for mod in json.loads(score["mods"])
-                         if isinstance(mod, dict) and isinstance(mod.get("acronym"), str))
-        rows.append(f"<tr><td>{title}<span>{difficulty}</span></td><td>{keys}</td>"
-                    f"<td>{escape(mods) or '—'}</td><td>{accuracy}</td><td>{score_pp}</td></tr>")
-        targets = projections.get(score["beatmap_id"], {})
-        if targets and mods in ("", "CL"):
-            details = []
-            for target, label in (("quaver", "Quaver rating"), ("etterna", "Etterna SSR")):
-                projection = targets.get(target)
-                if projection is None:
-                    details.append(f"<div><dt>{label}</dt><dd>Pending</dd></div>")
-                    continue
-                assumption = escape(ASSUMPTIONS[target])
-                details.append(f"<div><dt>{label}</dt><dd>{projection['rating']:.2f}</dd>"
-                               f"<span>At {assumption} · 1.00×</span></div>")
-            rows.append('<tr class="comparison"><td colspan="5"><details>'
-                        '<summary>Compare this chart</summary>'
-                        f'<dl>{"".join(details)}</dl>'
-                        '<p>These projections use the same chart at the target settings shown. '
-                        'Etterna evaluates note starts and chords with this calculator.</p>'
-                        '</details></td></tr>')
-    rows_html = "".join(rows) or '<tr><td colspan="5">No best scores available.</td></tr>'
+    for play in sort_plays((play for play in plays if play["game"] in selected), metric):
+        title = escape(play["title"] or "Untitled chart")
+        if play["url"]:
+            title = f'<a href="{escape(play["url"])}">{title}</a>'
+        difficulty = escape(play["difficulty"] or "")
+        keys = f"{play['key_count']:g}K" if play["key_count"] else "—"
+        accuracy = f"{play['accuracy']:.2%}" if play["accuracy"] is not None else "—"
+        metrics = []
+        for column in METRICS:
+            value = play["ratings"].get(column)
+            detail = ""
+            if column in play["projected"]:
+                detail = f"<span>Projected at {escape(ASSUMPTIONS[column])} · 1.00×</span>"
+            metrics.append(f"<td>{value:,.2f}{detail}</td>" if value is not None else "<td>—</td>")
+        rows.append(f'<tr><td>{GAMES[play["game"]]}</td><td>{title}<span>{difficulty}</span></td>'
+                    f'<td>{keys}</td><td>{escape(play["mods"]) or "—"}</td><td>{accuracy}</td>'
+                    f'{"".join(metrics)}</tr>')
+    rows_html = "".join(rows) or '<tr><td colspan="8">No plays imported for the selected games.</td></tr>'
+    filters = "".join(
+        f'<label><input type="checkbox" name="game" value="{game}"'
+        f'{" checked" if game in selected else ""}> {label}</label>'
+        for game, label in GAMES.items()
+    )
+    options = "".join(
+        f'<option value="{key}"{" selected" if key == metric else ""}>Highest {label}</option>'
+        for key, label in METRICS.items()
+    )
+    headers = []
+    for key, label in METRICS.items():
+        sort_attribute = ' aria-sort="descending"' if key == metric else ""
+        headers.append(f'<th scope="col"{sort_attribute}>{label}</th>')
     heading = f'<h1>{name}</h1><p>osu!mania synced {escape(synced)}</p>'
     return page(name, heading + f"""
       <section class="games" aria-label="Game profiles">{''.join(cards)}</section>
-      <section class="plays"><h2>osu!mania best plays</h2>
+      <section class="plays" id="plays"><h2>Best plays</h2>
+        <form class="play-filters" method="get" action="#plays">
+          <input type="hidden" name="filter" value="1">
+          <fieldset><legend>Games</legend>{filters}</fieldset>
+          <label>Sort by <select name="sort">{options}</select></label>
+          <button type="submit">Apply</button>
+        </form>
         <div class="table-scroll"><table>
-          <thead><tr><th scope="col">Beatmap</th><th scope="col">Keys</th>
-            <th scope="col">Mods</th><th scope="col">Accuracy</th><th scope="col">PP</th></tr></thead>
+          <thead><tr><th scope="col">Game</th><th scope="col">Chart</th><th scope="col">Keys</th>
+            <th scope="col">Mods</th><th scope="col">Accuracy</th>{''.join(headers)}</tr></thead>
           <tbody>{rows_html}</tbody>
         </table></div>
       </section>""")
@@ -248,7 +344,8 @@ def serve(args):
                 self.wfile.write(body)
 
         def do_GET(self):
-            path = urlsplit(self.path).path
+            request_url = urlsplit(self.path)
+            path = request_url.path
             if path == "/style.css":
                 self.send_content(200, stylesheet, "text/css; charset=utf-8")
                 return
@@ -271,21 +368,15 @@ def serve(args):
                         links = dict(db.execute(
                             "SELECT provider, handle FROM profile_links WHERE profile_slug = ?", (slug,)
                         ))
-                        scores = db.execute(
-                            "SELECT * FROM osu_scores WHERE profile_slug = ? ORDER BY position", (slug,)
-                        ).fetchall()
-                        projections = {}
-                        for projection in db.execute("""
-                            SELECT DISTINCT chart.beatmap_id, p.target, p.rating
-                            FROM osu_scores s JOIN osu_charts chart ON s.beatmap_id = chart.beatmap_id
-                            JOIN projections p ON chart.sha256 = p.chart_sha256
-                            WHERE s.profile_slug = ? AND p.rate = 1.0 AND p.conversion_version = ?
-                              AND ((p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?)
-                                OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
-                        """, (slug, CONVERSION_VERSION, QUAVER_VERSION, ETTERNA_VERSION)):
-                            targets = projections.setdefault(projection["beatmap_id"], {})
-                            targets[projection["target"]] = projection
-                        self.send_content(200, render_profile(profile, links, scores, projections).encode())
+                        query = parse_qs(request_url.query)
+                        selected = set(query.get("game", ())) & GAMES.keys()
+                        if "filter" not in query and "game" not in query:
+                            selected = GAMES.keys()
+                        metric = query.get("sort", ["pp"])[0]
+                        if metric not in METRICS:
+                            metric = "pp"
+                        plays = load_plays(db, slug)
+                        self.send_content(200, render_profile(profile, links, plays, selected, metric).encode())
                         return
             self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
 
@@ -306,6 +397,8 @@ def main():
     sync.add_argument("--quaver-id", type=int)
     sync.add_argument("--etterna")
     sync.add_argument("--limit", type=int, default=25)
+    quaver = commands.add_parser("import-quaver")
+    quaver.add_argument("--slug", required=True)
     project = commands.add_parser("compare")
     project.add_argument("--beatmap-id", type=int, required=True)
     project.add_argument("--quaver-dll", type=Path)
@@ -322,6 +415,10 @@ def main():
             if args.osu_id < 1 or (args.quaver_id is not None and args.quaver_id < 1):
                 parser.error("Provider account IDs must be positive.")
             import_profile(args)
+        elif args.command == "import-quaver":
+            if not SLUG.fullmatch(args.slug):
+                parser.error("Use a lowercase profile slug.")
+            import_quaver(args)
         elif args.command == "compare":
             with closing(connect(args.database)) as db:
                 db.executescript((ROOT / "schema.sql").read_text())
@@ -333,9 +430,9 @@ def main():
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         parser.exit(1, "Quaver calculator failed. Run the worker directly for build diagnostics.\n")
     except URLError as error:
-        parser.exit(1, f"osu! request failed ({getattr(error, 'code', 'network error')}).\n")
+        parser.exit(1, f"Provider request failed ({getattr(error, 'code', 'network error')}).\n")
     except (KeyError, TypeError, json.JSONDecodeError):
-        parser.exit(1, "Unexpected osu! response.\n")
+        parser.exit(1, "Unexpected provider response.\n")
     except sqlite3.IntegrityError:
         parser.exit(1, "Import conflicts with a profile already stored in this database.\n")
     except (ValueError, OSError) as error:

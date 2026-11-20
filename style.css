@@ -52,8 +52,35 @@ table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nu
 th, td { padding: .8rem 1.2rem; text-align: left; border-top: 1px solid var(--line); }
 th { font-size: .875rem; color: var(--muted); }
 td span { display: block; margin-top: .25rem; font-size: .875rem; }
-th:nth-last-child(-n+2), td:nth-last-child(-n+2) { text-align: right; }
+th:nth-last-child(-n+4), td:nth-last-child(-n+4) { text-align: right; }
+th[aria-sort] { color: #edf2fb; }
 .profile-list { padding: 1.2rem 2.5rem; }
-.comparison td { text-align: left; background: #151a25; }
-.comparison summary { cursor: pointer; color: #b2d6ff; }
-.comparison p { font-size: .875rem; }
+.play-filters {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: .8rem 1.2rem;
+  padding: 0 1.2rem 1.2rem;
+}
+.play-filters fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem 1rem;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.play-filters label, .play-filters legend { font-size: .9rem; }
+.play-filters legend { margin-bottom: .35rem; color: var(--muted); }
+.play-filters :is(select, button) {
+  font: inherit;
+  padding: .4rem .65rem;
+  border: 1px solid var(--line);
+  border-radius: .35rem;
+  color: inherit;
+  background: #242d3e;
+}
+.play-filters select { appearance: none; }
+.play-filters button { cursor: pointer; }
+.table-scroll td:nth-last-child(-n+3) span { min-width: 8rem; }
+.table-scroll td[colspan] { text-align: left; }

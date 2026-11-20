@@ -38,6 +38,19 @@ CREATE TABLE IF NOT EXISTS osu_charts (
     content BLOB NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS quaver_scores (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    quaver_id INTEGER NOT NULL,
+    score_id INTEGER NOT NULL,
+    map_id INTEGER,
+    title TEXT,
+    difficulty TEXT,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    accuracy REAL,
+    rating REAL,
+    PRIMARY KEY (profile_slug, score_id)
+);
+
 CREATE TABLE IF NOT EXISTS projections (
     chart_sha256 TEXT NOT NULL,
     target TEXT NOT NULL CHECK (target IN ('quaver', 'etterna')),

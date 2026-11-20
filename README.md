@@ -10,13 +10,17 @@ Set `OSU_CLIENT_ID` and `OSU_CLIENT_SECRET` in the environment or the ignored
 
 ```sh
 python3 maniahub.py import-osu --osu-id 2528257 --slug zxuu --quaver-id 5137 --etterna zxuu
+python3 maniahub.py import-quaver --slug zxuu
 python3 maniahub.py serve
 ```
 
 Open [the local profile](http://127.0.0.1:8000/u/zxuu). The importer stores
 official stats and best scores and attempts to cache a native 4K chart.
 The local web server reads SQLite without contacting game services.
-Quaver and Etterna cards show their linked profiles while stats are pending.
+The best-plays table combines imported osu!mania and Quaver scores. Tick games
+to include and sort by highest PP, Quaver rating, or Etterna SSR. Plays without
+the selected metric appear last. Saved projections appear in the same row
+with their target assumptions. Etterna score import is pending provider access.
 The bundled server is for local development.
 
 ## Calculate the first chart comparison
@@ -49,8 +53,8 @@ python3 maniahub.py compare --beatmap-id 5203925 \
   --quaver-dll data/calculators/quaver/QuaverCalculator.dll --etterna
 ```
 
-Reload the local profile and expand **Compare this chart** below the play.
-The page reads saved projections from SQLite. Test chart conversion with
+Reload the local profile to see the saved projections inline on the play's row.
+The page reads saved projections from SQLite. Test chart conversion and sorting with
 `python3 -m unittest discover -s tests`.
 
 ## First release
