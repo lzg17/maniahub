@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+/secrets/
+/data/
+/backups/
+/chart-cache/
+/provider-responses/
+*.sqlite*
+*.db
+*.db-shm
+*.db-wal
+/target/
+**/bin/
+**/obj/
