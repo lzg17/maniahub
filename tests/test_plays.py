@@ -44,6 +44,23 @@ class PlaySortingTests(unittest.TestCase):
         public = render_profile(profile, {}, [], {"etterna"}, "pp", stats, 4, None)
         self.assertNotIn("Recalculate profile", public)
 
+    def test_etterna_projection_displays_the_value_used_for_sorting(self):
+        profile = {"username": "Test", "slug": "test", "osu_id": 7}
+        play = {
+            "game": "etterna", "title": "Example", "difficulty": "Challenge", "url": None,
+            "accuracy": .9, "key_count": 4, "mods": "1.00×", "chart_sha256": "test",
+            "ratings": {"pp": 145, "quaver": 20, "etterna": 15},
+            "projected": {"pp": True, "quaver": True},
+            "estimate_details": {
+                "pp": {"estimate_low": 120, "estimate_high": 170, "basis": "judgements"},
+                "quaver": {"estimate_low": 20, "estimate_high": 20, "basis": "replay"},
+            },
+        }
+        page = render_profile(profile, {}, [play], {"etterna"}, "pp", {}, 4, None)
+        self.assertIn('title="Estimated from Etterna judgements and Wife accuracy">145.00</td>', page)
+        self.assertIn('title="Replay tap timing with estimated hold outcomes">20.00</td>', page)
+        self.assertNotIn("120.00–170.00", page)
+
 
 class ScoreImportTests(unittest.TestCase):
     def test_converted_osu_play_uses_the_played_key_mod(self):

@@ -705,10 +705,8 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             displayed = "—" if value is None else f"{value:,.2f}"
             estimate = play.get("estimate_details", {}).get(column)
             if estimate:
-                low, high = estimate["estimate_low"], estimate["estimate_high"]
                 basis = ("Replay tap timing with estimated hold outcomes" if estimate["basis"] == "replay"
                          else "Estimated from Etterna judgements and Wife accuracy")
-                displayed = f"≈ {low:,.2f}" if f"{low:.2f}" == f"{high:.2f}" else f"{low:,.2f}–{high:,.2f}"
                 tooltip = f' title="{basis}"'
             elif column in play["projected"]:
                 tooltip = f' title="Chart scenario at {escape(ASSUMPTIONS[column])} · {play["rate"]:.2f}×"'

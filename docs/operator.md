@@ -94,9 +94,10 @@ Wife3 accuracy and source judgement windows. **Add Etterna replays** accepts
 `Save/ReplaysV2` and uses matching tap offsets. The app checks those offsets
 against the imported score and stores only the derived judgement counts.
 
-Both methods model hold releases from the saved outcomes. The projection
-shows a range for count-only estimates and an approximate value when tap
-timing is known. It leaves the value blank when the score and chart counts
+Both methods model hold releases from the saved outcomes. The table shows
+the midpoint of a judgement-based estimate or the value calculated from
+replay timing. The same value is used for sorting and account totals.
+It leaves the value blank when the score and chart counts
 cannot be reconciled. Rebuild the Rust osu! calculator when upgrading from
 a version that only accepted chart and rate.
 
