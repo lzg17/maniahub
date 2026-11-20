@@ -8,9 +8,11 @@ import math
 import re
 import subprocess
 import sys
+from functools import cache
 from xml.etree import ElementTree
 
-from comparisons import mania_notes, project_chart
+from comparisons import OSU_VERSION, QUAVER_VERSION, chart_layout, mania_notes, osu_rating, quaver_rating
+from timing_estimates import MODEL_VERSION, TARGETS, replay_judgements, target_histograms
 
 
 MAX_PROFILE_SIZE = 64 * 1024 * 1024
@@ -58,7 +60,32 @@ def read_profile_stream(raw):
     return root
 
 
-def local_plays(root):
+def score_evidence(score):
+    if score.findtext("wv") not in (None, "3"):
+        return None
+
+    def count(path):
+        value = score.findtext(path, "").strip()
+        return int(value) if value.isdecimal() and len(value) <= 7 else None
+
+    holds = [count(f"HoldNoteScores/{kind}") for kind in ("Held", "LetGo", "MissedHold")]
+    if score.find("HoldNoteScores") is None:
+        holds = [0, 0, 0]
+    if any(value is None for value in holds):
+        return None
+    mines = count("TapNoteScores/HitMine") or 0
+    for bucket, wife, scale in (
+        ("TNSNormalized", number(score.findtext("SSRNormPercent"), maximum=1), 1.0),
+        ("TapNoteScores", number(score.findtext("WifeScore"), maximum=1),
+         number(score.findtext("JudgeScale"), .2, 2)),
+    ):
+        taps = [count(f"{bucket}/{kind}") for kind in ("W1", "W2", "W3", "W4", "W5", "Miss")]
+        if wife is not None and scale and all(value is not None for value in taps) and sum(taps):
+            return {"taps": taps, "holds": holds, "wife": wife, "scale": scale, "mines": mines}
+    return None
+
+
+def local_plays(root, *, include_evidence=False):
     for chart in root.findall("./PlayerScores/Chart"):
         chart_key = chart.get("Key", "")
         if not CHART_KEY.fullmatch(chart_key):
@@ -80,26 +107,31 @@ def local_plays(root):
                 current = score.findtext("SSRCalcVersion") == "527"
                 nocc = score.findtext("NoChordCohesion", "").lower() in ("1", "true")
                 eligible = current and nocc and all(value is not None for value in values.values())
-                candidate = (ssr, score_key, accuracy, values if eligible else None)
+                candidate = (ssr, score_key, accuracy, values if eligible else None,
+                             score_evidence(score) if include_evidence else None)
                 if "any" not in best or candidate[:2] > best["any"][:2]:
                     best["any"] = candidate
                 if eligible and ("eligible" not in best or candidate[:2] > best["eligible"][:2]):
                     best["eligible"] = candidate
             if best:
-                ssr, score_key, accuracy, values = best.get("eligible", best["any"])
-                yield chart_key, chart.get("Song"), chart.get("Steps"), rate, score_key, accuracy, ssr, values
+                ssr, score_key, accuracy, values, evidence = best.get("eligible", best["any"])
+                play = (chart_key, chart.get("Song"), chart.get("Steps"), rate, score_key, accuracy, ssr, values)
+                yield (*play, evidence) if include_evidence else play
 
 
 def import_local_profile(db, slug, keys, profile, charts_dir=None):
     if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
         raise ValueError("Import the hub profile before adding local Etterna scores.")
     rows = []
+    inputs = []
     charts = {}
     paired = dict(db.execute("""
         SELECT DISTINCT chart_key, chart_sha256 FROM etterna_scores
         WHERE profile_slug = ? AND key_count = ? AND chart_sha256 IS NOT NULL
     """, (slug, keys)))
-    for chart_key, song, difficulty, rate, key, accuracy, ssr, skillsets in local_plays(profile):
+    for chart_key, song, difficulty, rate, key, accuracy, ssr, skillsets, evidence in local_plays(
+        profile, include_evidence=True
+    ):
         if charts_dir and chart_key not in charts:
             path = charts_dir / f"{chart_key}.osu"
             charts[chart_key] = None
@@ -111,6 +143,8 @@ def import_local_profile(db, slug, keys, profile, charts_dir=None):
         rows.append((slug, keys, key, chart_key, song, difficulty, accuracy, rate, ssr,
                      json.dumps(skillsets) if skillsets else None,
                      chart["sha256"] if chart else paired.get(chart_key)))
+        if evidence is not None:
+            inputs.append((slug, keys, key, json.dumps(evidence)))
 
     if not rows:
         raise ValueError("This Etterna save contains no valid rated plays.")
@@ -120,6 +154,7 @@ def import_local_profile(db, slug, keys, profile, charts_dir=None):
                        ((chart["sha256"], chart["content"]) for chart in charts.values() if chart))
         db.execute("DELETE FROM etterna_scores WHERE profile_slug = ? AND key_count = ?", (slug, keys))
         db.executemany("INSERT INTO etterna_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        db.executemany("INSERT INTO etterna_score_inputs VALUES (?, ?, ?, ?)", inputs)
         db.execute("INSERT OR REPLACE INTO etterna_local_stats VALUES (?, ?, ?, ?)",
                    (slug, keys, rating, len(rows)))
     projected, _ = recalculate_local_charts(db, slug, keys)
@@ -185,20 +220,71 @@ def save_pairing(db, slug, keys, chart_key, chart):
 
 def recalculate_local_charts(db, slug, keys):
     scenarios = db.execute("""
-        SELECT DISTINCT s.chart_key, s.rate, c.sha256
+        SELECT s.score_key, s.rate, c.sha256, i.evidence, r.judgements
         FROM etterna_scores s JOIN etterna_chart_files c ON c.sha256 = s.chart_sha256
+        JOIN etterna_score_inputs i USING (profile_slug, key_count, score_key)
+        LEFT JOIN etterna_replay_taps r ON r.profile_slug = s.profile_slug AND r.score_key = s.score_key
         WHERE s.profile_slug = ? AND s.key_count = ?
     """, (slug, keys)).fetchall()
     projected = 0
-    for chart_key, rate, digest in scenarios:
+    @cache
+    def chart_notes(digest):
+        content = db.execute("SELECT content FROM etterna_chart_files WHERE sha256 = ?", (digest,)).fetchone()[0]
+        return content, mania_notes(content, keys)
+
+    @cache
+    def quaver_difficulty(digest, rate):
+        content, notes = chart_notes(digest)
+        return quaver_rating(content, notes, None, None, rate)
+
+    for key, rate, digest, raw, replay in scenarios:
         if not 0.5 <= rate <= 2:
             continue
-        chart = db.execute("SELECT * FROM etterna_chart_files WHERE sha256 = ?", (digest,)).fetchone()
+        evidence = json.loads(raw)
+        replay = json.loads(replay) if replay else None
+        exact = replay and replay["evidence"] == evidence
+        try:
+            _, notes = chart_notes(digest)
+            histograms = target_histograms(evidence, len(notes), sum(end is not None for _, _, end in notes),
+                                           replay["counts"] if exact else None)
+        except (OSError, ValueError):
+            continue
+        with db:
+            db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)", (digest, chart_layout(notes, keys)))
         for target in ("pp", "quaver"):
             try:
-                project_chart(db, chart, keys, rate, target, source="etterna")
+                mixes = histograms[target]
+                if target == "pp":
+                    values = [osu_rating(notes, rate, keys, mix) for mix in mixes]
+                else:
+                    difficulty = quaver_difficulty(digest, rate)
+                    weights = TARGETS["quaver"][1]
+                    values = [difficulty * (max(0, sum(n * w for n, w in zip(mix, weights)) / sum(mix)) / 98) ** 6
+                              for mix in mixes]
+                if not all(math.isfinite(value) and value >= 0 for value in values):
+                    raise ValueError("Invalid projected rating.")
             except (ImportError, OSError, ValueError, subprocess.SubprocessError):
-                print(f"Etterna chart {chart_key}: {target} projection unavailable.", file=sys.stderr)
+                print(f"Etterna score {key}: {target} estimate unavailable.", file=sys.stderr)
             else:
+                with db:
+                    db.execute("""
+                        INSERT OR REPLACE INTO etterna_score_estimates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                               (slug, keys, key, target, digest, min(values), max(values),
+                                "replay" if exact else "judgements", MODEL_VERSION,
+                                OSU_VERSION if target == "pp" else QUAVER_VERSION))
                 projected += 1
     return projected, 2 * len(scenarios)
+
+
+def import_replay(db, slug, keys, score_key, content):
+    row = db.execute("""
+        SELECT evidence FROM etterna_score_inputs WHERE profile_slug = ? AND key_count = ? AND score_key = ?
+    """, (slug, keys, score_key)).fetchone()
+    if row is None:
+        raise ValueError("This replay has no matching imported Etterna score in this mode.")
+    evidence = json.loads(row["evidence"])
+    counts = replay_judgements(content, evidence, keys)
+    with db:
+        db.execute("INSERT OR REPLACE INTO etterna_replay_taps VALUES (?, ?, ?)",
+                   (slug, score_key, json.dumps({"evidence": evidence, "counts": counts})))

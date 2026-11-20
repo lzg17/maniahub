@@ -87,10 +87,24 @@ The command-line importer still accepts an explicit `--charts-dir` for bulk
 maintenance. EtternaOnline's public chart metadata does not supply the note
 and timing data needed for these calculations.
 
+Etterna-to-osu!mania and Etterna-to-Quaver projections also require tap and
+hold judgements from the XML. Use **Update Etterna save** to add them to
+an existing import. ManiaHub fits plausible target judgement counts to the
+Wife3 accuracy and source judgement windows. **Add Etterna replays** accepts
+`Save/ReplaysV2` and uses matching tap offsets. The app checks those offsets
+against the imported score and stores only the derived judgement counts.
+
+Both methods model hold releases from the saved outcomes. The projection
+shows a range for count-only estimates and an approximate value when tap
+timing is known. It leaves the value blank when the score and chart counts
+cannot be reconciled. Rebuild the Rust osu! calculator when upgrading from
+a version that only accepted chart and rate.
+
 ## Projected account ratings and ranks
 
-The cards estimate performance for the selected key mode using the full
-imported pool, independent of the plays table's source filters. osu! and
+The cards estimate performance for the selected key mode using native
+ratings and score-based estimates, independent of the plays table's source
+filters. They use the midpoint of each score range for aggregation. osu! and
 Quaver use 0.95 weighting with the best value per known chart layout.
 Where a native baseline is available, the estimate adds the change in
 weighted rating from the imported pool to the official total. This estimates
@@ -98,7 +112,9 @@ the effect of adding plays while retaining the contribution from history
 outside the import. Etterna aggregates each of the seven skillsets and
 averages them, using up to two rated plays at distinct rates per chart.
 
-Converted charts are treated as eligible hypothetical plays. The estimates
+Score-based projections are treated as eligible hypothetical plays.
+Fixed-accuracy chart scenarios stay in the plays table and are excluded
+from the account estimates. The estimates
 depend on the imported score coverage, converted accuracy assumptions,
 and which chart layouts can be matched. `refresh-ranks` samples public
 leaderboard pages, records the observed rank or range, and leaves scores

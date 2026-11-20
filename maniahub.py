@@ -26,15 +26,16 @@ from urllib.request import Request, urlopen
 
 from account_projections import account_estimates
 from comparisons import (
-    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
+    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
 from etterna_charts import MAX_SIMFILE_BATCH, index_songs, index_uploaded_batch
 from etterna_local import (
-    MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream,
+    MAX_PROFILE_SIZE, import_local_profile, import_replay, read_profile, read_profile_stream,
     recalculate_local_charts, resolve_local_charts,
 )
 from leaderboard import rank_sample
+from timing_estimates import MODEL_VERSION
 
 
 ROOT = Path(__file__).resolve().parent
@@ -470,22 +471,26 @@ def load_plays(db, slug, keys):
         })
     etterna_projections = {}
     for projection in db.execute("""
-        SELECT s.score_key, p.target, p.rating FROM etterna_scores s
-        JOIN etterna_projections p ON p.chart_sha256 = s.chart_sha256 AND p.rate = s.rate
-        WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
-          AND ((p.target = 'pp' AND p.goal = 0.98 AND p.calculator_version = ?)
-            OR (p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?))
-    """, (slug, keys, ETTERNA_CONVERSION_VERSION, OSU_VERSION, QUAVER_VERSION)):
-        etterna_projections.setdefault(projection["score_key"], {})[projection["target"]] = projection["rating"]
+        SELECT s.score_key, p.target, p.estimate_low, p.estimate_high, p.basis FROM etterna_scores s
+        JOIN etterna_score_estimates p USING (profile_slug, key_count, score_key, chart_sha256)
+        WHERE s.profile_slug = ? AND s.key_count = ? AND p.model_version = ?
+            AND ((p.target = 'pp' AND p.calculator_version = ?)
+                OR (p.target = 'quaver' AND p.calculator_version = ?))
+    """, (slug, keys, MODEL_VERSION, OSU_VERSION, QUAVER_VERSION)):
+        etterna_projections.setdefault(projection["score_key"], {})[projection["target"]] = projection
     for score in db.execute("""
-        SELECT s.*, layout.layout_sha256 FROM etterna_scores s
+        SELECT s.*, layout.layout_sha256, i.evidence IS NOT NULL AS has_evidence FROM etterna_scores s
+        LEFT JOIN etterna_score_inputs i USING (profile_slug, key_count, score_key)
         LEFT JOIN chart_layouts layout ON layout.chart_sha256 = s.chart_sha256
         WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.ssr DESC, s.score_key
     """, (slug, keys)):
         projected = etterna_projections.get(score["score_key"], {})
         plays.append({
             **dict(score), "game": "etterna", "mods": f"{score['rate']:.2f}×", "projected": projected,
-            "ratings": {"etterna": score["ssr"], **projected}, "url": None,
+            "ratings": {"etterna": score["ssr"], **{
+                target: (row["estimate_low"] + row["estimate_high"]) / 2 for target, row in projected.items()
+            }},
+            "estimate_details": projected, "url": None,
             "chart_identity": score["layout_sha256"] or ("etterna", score["chart_key"]),
             "skillsets": json.loads(score["skillsets"]) if score["skillsets"] else None,
         })
@@ -596,6 +601,10 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
     ranks = ranks or {}
     counts = projection_coverage(plays)
     missing = counts["missing_etterna_charts"]
+    etterna_plays = [play for play in plays if play["game"] == "etterna"]
+    needs_evidence = any(not play.get("has_evidence") for play in etterna_plays)
+    replay_keys = " ".join(play["score_key"] for play in etterna_plays if play.get("has_evidence")
+                           and re.fullmatch(r"S[0-9a-fA-F]{40}", play["score_key"]))
 
     def projected_summary(game):
         if game not in estimates:
@@ -645,17 +654,18 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             status = "<p>Account stats unavailable from EtternaOnline.</p>"
         else:
             status = "<p>Account stats pending.</p>"
-        if provider == "etterna" and upload_token and not (snapshot and snapshot.get("local_imported")):
+        if provider == "etterna" and upload_token and (needs_evidence or not (snapshot and snapshot.get("local_imported"))):
             upload_path = f"/u/{profile['slug']}/etterna-import?keys={keys}"
+            upload_label = "Update Etterna save" if snapshot and snapshot.get("local_imported") else "Upload Etterna save"
             picker = f"""<div class="etterna-upload profile-action" data-action-path="{escape(upload_path)}"
                               data-action-token="{escape(upload_token)}">
-                <button type="button">Upload Etterna save</button>
+                <button type="button">{upload_label}</button>
                 <input type="file" accept=".xml,.gz" hidden>
                 <p>Choose Etterna.xml or Etterna.xml.gz for {keys}K.</p>
                 <p role="status" hidden></p>
               </div>"""
             status = status + picker if snapshot else picker
-        elif provider == "etterna" and upload_token and missing and snapshot and snapshot.get("local_imported"):
+        if provider == "etterna" and upload_token and missing and snapshot and snapshot.get("local_imported"):
             folder_path = f"/u/{profile['slug']}/etterna-songs?keys={keys}"
             recalculate_path = f"/u/{profile['slug']}/recalculate?keys={keys}"
             status += f"""<div class="etterna-upload profile-action" data-action-path="{escape(folder_path)}"
@@ -664,6 +674,17 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
               <button type="button">Choose Etterna Songs folder</button>
               <input type="file" webkitdirectory multiple hidden>
               <p>Only chart files are sent. Audio and artwork stay on your device.</p>
+              <p role="status" hidden></p>
+            </div>"""
+        if provider == "etterna" and upload_token and replay_keys:
+            replay_path = f"/u/{profile['slug']}/etterna-replay?keys={keys}"
+            recalculate_path = f"/u/{profile['slug']}/recalculate?keys={keys}"
+            status += f"""<div class="etterna-upload profile-action" data-action-path="{replay_path}"
+                                data-action-token="{escape(upload_token)}" data-replay-keys="{replay_keys}"
+                                data-recalculate-path="{recalculate_path}">
+              <button type="button">Add Etterna replays</button>
+              <input type="file" webkitdirectory multiple hidden>
+              <p>Choose your Etterna Save/ReplaysV2 folder for tighter estimates.</p>
               <p role="status" hidden></p>
             </div>"""
         cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
@@ -681,13 +702,23 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
         for column in METRICS:
             value = play["ratings"].get(column)
             tooltip = ""
-            if column in play["projected"]:
-                tooltip = f' title="Projected at {escape(ASSUMPTIONS[column])} · {play["rate"]:.2f}×"'
+            displayed = "—" if value is None else f"{value:,.2f}"
+            estimate = play.get("estimate_details", {}).get(column)
+            if estimate:
+                low, high = estimate["estimate_low"], estimate["estimate_high"]
+                basis = ("Replay tap timing with estimated hold outcomes" if estimate["basis"] == "replay"
+                         else "Estimated from Etterna judgements and Wife accuracy")
+                displayed = f"≈ {low:,.2f}" if f"{low:.2f}" == f"{high:.2f}" else f"{low:,.2f}–{high:,.2f}"
+                tooltip = f' title="{basis}"'
+            elif column in play["projected"]:
+                tooltip = f' title="Chart scenario at {escape(ASSUMPTIONS[column])} · {play["rate"]:.2f}×"'
             if value is None:
                 reason = ("Etterna chart unavailable to this site." if play["game"] == "etterna"
-                          and not play["chart_sha256"] else "No calculation available for this play.")
+                          and not play["chart_sha256"] else
+                          "Update the Etterna save to import its judgements." if play["game"] == "etterna"
+                          and not play.get("has_evidence") else "No calculation available for this play.")
                 tooltip = f' title="{reason}"'
-            metrics.append(f"<td{tooltip}>{'—' if value is None else f'{value:,.2f}'}</td>")
+            metrics.append(f"<td{tooltip}>{displayed}</td>")
         rows.append(f'<tr><td>{GAMES[play["game"]]}</td><td>{title}<span>{difficulty}</span></td>'
                     f'<td>{key_label}</td><td>{escape(play["mods"]) or "—"}</td><td>{accuracy}</td>'
                     f'{"".join(metrics)}</tr>')
@@ -810,7 +841,7 @@ def serve(args):
         def do_POST(self):
             target = urlsplit(self.path)
             match = re.fullmatch(
-                r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|etterna-songs|recalculate)", target.path
+                r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|etterna-songs|etterna-replay|recalculate)", target.path
             )
             if not match:
                 self.send_json(404, {"error": "Profile action unavailable."})
@@ -836,10 +867,10 @@ def serve(args):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
-            limit = MAX_SIMFILE_BATCH if action == "etterna-songs" else MAX_PROFILE_SIZE
+            limit = {"etterna-songs": MAX_SIMFILE_BATCH, "etterna-replay": 4 * 1024 * 1024}.get(action, MAX_PROFILE_SIZE)
             if action != "recalculate" and (not 0 < length <= limit
                                            or self.headers.get_content_type() != "application/octet-stream"):
-                message = "Invalid chart batch." if action == "etterna-songs" else "Choose an Etterna save up to 64 MB."
+                message = "The uploaded file or batch is too large or empty."
                 self.send_json(413, {"error": message})
                 return
             if action == "recalculate" and length != 0:
@@ -857,6 +888,12 @@ def serve(args):
                         result = recalculate_profile(db, slug, int(keys), args.etterna_charts_dir)
                     elif action == "etterna-songs":
                         result = {"matched": index_uploaded_batch(db, slug, content)}
+                    elif action == "etterna-replay":
+                        score_key = query.get("score", [""])[0]
+                        if not re.fullmatch(r"S[0-9a-fA-F]{40}", score_key):
+                            raise ValueError("Choose an Etterna replay that matches an imported score.")
+                        import_replay(db, slug, int(keys), score_key, content)
+                        result = {"matched": 1}
                     else:
                         profile = read_profile_stream(BytesIO(content))
                         count, _ = import_local_profile(db, slug, int(keys), profile)

@@ -17,7 +17,6 @@ ETTERNA_VERSION = "MinaCalc v527 / minacalc-rs 99a9d6a2995e57f9e134b2175aecc337f
 OSU_VERSION = "rosu-pp 4.0.1"
 CONVERSION_VERSION = "osu-native-4k-v1"
 QUAVER_CONVERSION_VERSION = "quaver-native-v1"
-ETTERNA_CONVERSION_VERSION = "etterna-paired-osu-v1"
 ASSUMPTIONS = {
     "quaver": "98.00% Quaver accuracy",
     "etterna": "93.00% SSR score goal",
@@ -158,7 +157,7 @@ def osu_chart_from_notes(notes, keys):
     return "\n".join(lines).encode()
 
 
-def osu_rating(notes, rate, keys):
+def osu_rating(notes, rate, keys, judgements=None):
     executable = os.getenv("MANIAHUB_OSU_CALCULATOR") or CALCULATORS / "maniahub-osu"
     with TemporaryDirectory(prefix="maniahub-chart-") as directory:
         chart = Path(directory) / "chart.osu"
@@ -166,7 +165,10 @@ def osu_rating(notes, rate, keys):
         if mania_notes(content, keys) != sorted((tuple(note) for note in notes), key=lambda note: note[:2]):
             raise ValueError("osu! conversion changed the chart's lane timing or hold ends.")
         chart.write_bytes(content)
-        result = subprocess.run([executable, str(chart), str(rate)],
+        command = [executable, str(chart), str(rate)]
+        if judgements is not None:
+            command.append(",".join(map(str, judgements)))
+        result = subprocess.run(command,
                                 capture_output=True, text=True, timeout=30, check=True)
     return float(result.stdout)
 
@@ -193,7 +195,6 @@ def project_chart(db, chart, keys, rate, target, *, dotnet=None, assembly=None, 
     table, conversion = {
         "osu": ("projections", CONVERSION_VERSION),
         "quaver": ("quaver_projections", QUAVER_CONVERSION_VERSION),
-        "etterna": ("etterna_projections", ETTERNA_CONVERSION_VERSION),
     }[source]
     params = (chart["sha256"], target, rate, goal, version, conversion)
     saved = db.execute(f"""

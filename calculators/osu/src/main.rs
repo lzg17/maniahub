@@ -9,10 +9,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("Expected a clock rate from 0.5 to 2.0.".into());
     }
     let map = Beatmap::from_path(path)?;
-    let performance = ManiaPerformance::new(&map)
-        .lazer(true)
-        .clock_rate(rate)
-        .accuracy(98.0)
+    let calculator = ManiaPerformance::new(&map).lazer(true).clock_rate(rate);
+    let calculator = if let Some(judgements) = args.next() {
+        let counts: Vec<u32> = judgements.split(',').map(str::parse).collect::<Result<_, _>>()?;
+        let [n320, n300, n200, n100, n50, misses] = counts.as_slice() else {
+            return Err("Expected six mania judgement counts.".into());
+        };
+        calculator.n320(*n320).n300(*n300).n200(*n200).n100(*n100).n50(*n50).misses(*misses)
+    } else {
+        calculator.accuracy(98.0)
+    };
+    let performance = calculator
         .checked_calculate()
         .map_err(|_| "Unsupported mania chart.")?;
     println!("{}", performance.pp);

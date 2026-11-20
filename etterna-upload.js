@@ -46,12 +46,38 @@ function bindProfileAction(action) {
     await request(action.dataset.recalculatePath, null);
   }
 
+  async function indexReplays(selected) {
+    const keys = new Set(action.dataset.replayKeys.split(" "));
+    const files = Array.from(selected).filter(file =>
+      keys.has(file.name) && file.size > 0 && file.size <= 4 * 1024 * 1024
+    );
+    if (!files.length) throw new Error("No replay files matched your imported Etterna scores.");
+    let matched = 0;
+    let problem = "";
+    for (const [index, file] of files.entries()) {
+      status.textContent = `Checking replays (${index + 1} of ${files.length})…`;
+      const url = new URL(action.dataset.actionPath, window.location.href);
+      url.searchParams.set("score", file.name);
+      try {
+        await request(url, file);
+        matched++;
+      } catch (error) {
+        problem ||= error.message;
+      }
+    }
+    if (!matched) throw new Error(problem || "No compatible replays were found.");
+    status.textContent = "Recalculating the profile…";
+    await request(action.dataset.recalculatePath, null);
+  }
+
   async function submit(body, progress) {
     button.disabled = true;
     status.hidden = false;
     status.textContent = progress;
     try {
-      if (action.dataset.recalculatePath) {
+      if (action.dataset.replayKeys) {
+        await indexReplays(body);
+      } else if (action.dataset.recalculatePath) {
         await indexSongs(body);
       } else {
         await request(action.dataset.actionPath, body);

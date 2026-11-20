@@ -132,6 +132,40 @@ CREATE TABLE IF NOT EXISTS etterna_projections (
     PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
 );
 
+CREATE TABLE IF NOT EXISTS etterna_score_inputs (
+    profile_slug TEXT NOT NULL,
+    key_count INTEGER NOT NULL,
+    score_key TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, key_count, score_key),
+    FOREIGN KEY (profile_slug, key_count, score_key)
+        REFERENCES etterna_scores(profile_slug, key_count, score_key) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS etterna_score_estimates (
+    profile_slug TEXT NOT NULL,
+    key_count INTEGER NOT NULL,
+    score_key TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('pp', 'quaver')),
+    chart_sha256 TEXT NOT NULL,
+    estimate_low REAL NOT NULL,
+    estimate_high REAL NOT NULL,
+    basis TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    calculator_version TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, key_count, score_key, target),
+    FOREIGN KEY (profile_slug, key_count, score_key)
+        REFERENCES etterna_scores(profile_slug, key_count, score_key) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS etterna_replay_taps (
+    profile_slug TEXT NOT NULL,
+    score_key TEXT NOT NULL,
+    judgements TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, score_key),
+    FOREIGN KEY (profile_slug) REFERENCES profiles(slug) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS etterna_chart_files (
     sha256 TEXT PRIMARY KEY,
     content BLOB NOT NULL

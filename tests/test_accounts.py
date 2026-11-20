@@ -52,3 +52,14 @@ class AccountTests(unittest.TestCase):
 
     def test_rank_reports_a_range_when_public_samples_do_not_reach_the_score(self):
         self.assertEqual(rank_bounds(5000, [(10000, 8500), (42229, 4852)]), (10001, 42229))
+
+    def test_account_totals_exclude_hypothetical_chart_scenarios(self):
+        plays = [
+            {"game": "osu", "chart_identity": "native", "ratings": {"pp": 100}, "skillsets": None},
+            {"game": "quaver", "chart_identity": "scenario", "ratings": {"pp": 900},
+             "projected": {"pp": 900}, "skillsets": None},
+            {"game": "etterna", "chart_identity": "estimated", "ratings": {"pp": 80},
+             "projected": {"pp": 80}, "estimate_details": {"pp": "judgements"}, "skillsets": None},
+        ]
+        rating, count, _ = account_estimates(plays, {"osu": (200, 25)})["osu"]
+        self.assertEqual((rating, count), (276, 2))

@@ -8,11 +8,15 @@ from etterna_local import SKILLSETS
 METRIC_BY_GAME = {"osu": "pp", "quaver": "quaver", "etterna": "etterna"}
 
 
+def supported_rating(play, metric):
+    return metric not in play.get("projected", {}) or metric in play.get("estimate_details", {})
+
+
 def chart_bests(plays, metric):
     values = {}
     for play in plays:
         rating = play["ratings"].get(metric)
-        if rating is not None:
+        if rating is not None and supported_rating(play, metric):
             key = play["chart_identity"]
             values[key] = max(values.get(key, 0), rating)
     return sorted(values.values(), reverse=True)
@@ -40,7 +44,7 @@ def etterna_aggregate(values):
 def etterna_overall(plays):
     best_by_rate = {}
     for play in plays:
-        if play["skillsets"] is None:
+        if play["skillsets"] is None or not supported_rating(play, "etterna"):
             continue
         key = (play["chart_identity"], play["rate"])
         current = best_by_rate.get(key)
@@ -65,7 +69,7 @@ def account_estimates(plays, official):
         native_plays = [play for play in plays if play["game"] == game]
         if game == "etterna":
             rating = etterna_overall(plays)
-            count = sum(play["skillsets"] is not None for play in plays)
+            count = sum(play["skillsets"] is not None and supported_rating(play, "etterna") for play in plays)
             basis = "Imported skillsets"
         else:
             pooled = chart_bests(plays, metric)

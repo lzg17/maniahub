@@ -16,6 +16,11 @@ shows the selected key mode. In the local preview, after importing your
 Etterna save, choose your **Etterna Songs folder** from the Etterna card.
 ManiaHub matches native charts and fills in the other ratings automatically.
 
+For Etterna projections, use **Update Etterna save** to import judgement
+counts. Add the **ReplaysV2** folder for estimates based on recorded tap
+timing. Chart-only scenarios are shown as such on hover and do not enter
+the projected account totals.
+
 ## Hosting
 
 The project is intended to run as one shared website. Visitors use it in their browser. The private preview is working, and public profile creation, ownership checks, and deployment are upcoming milestones.
