@@ -10,7 +10,7 @@
 *.db
 *.db-shm
 *.db-wal
-/target/
+**/target/
 **/bin/
 **/obj/
 __pycache__/

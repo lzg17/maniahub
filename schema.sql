@@ -16,6 +16,14 @@ CREATE TABLE IF NOT EXISTS profile_links (
     PRIMARY KEY (profile_slug, provider)
 );
 
+CREATE TABLE IF NOT EXISTS osu_variant_stats (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    pp REAL,
+    global_rank INTEGER,
+    PRIMARY KEY (profile_slug, key_count)
+);
+
 CREATE TABLE IF NOT EXISTS linked_profile_stats (
     profile_slug TEXT NOT NULL,
     provider TEXT NOT NULL,
@@ -62,6 +70,32 @@ CREATE TABLE IF NOT EXISTS quaver_scores (
     accuracy REAL,
     rating REAL,
     PRIMARY KEY (profile_slug, score_id)
+);
+
+CREATE TABLE IF NOT EXISTS quaver_score_charts (
+    profile_slug TEXT NOT NULL,
+    score_id INTEGER NOT NULL,
+    map_md5 TEXT NOT NULL,
+    rate REAL,
+    PRIMARY KEY (profile_slug, score_id),
+    FOREIGN KEY (profile_slug, score_id) REFERENCES quaver_scores(profile_slug, score_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS quaver_charts (
+    map_md5 TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    content BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS quaver_projections (
+    chart_sha256 TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('pp', 'etterna')),
+    rate REAL NOT NULL CHECK (rate > 0),
+    goal REAL NOT NULL CHECK (goal BETWEEN 0 AND 1),
+    calculator_version TEXT NOT NULL,
+    conversion_version TEXT NOT NULL,
+    rating REAL NOT NULL CHECK (rating >= 0),
+    PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
 );
 
 CREATE TABLE IF NOT EXISTS projections (

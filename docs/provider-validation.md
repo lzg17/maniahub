@@ -32,6 +32,19 @@ For each provider, test one public player and one representative 4K play. Record
   returned HTTP 200 for a public leaderboard account and HTTP 404 for
   `zxuu`. The importer preserves any prior snapshot on a failed request.
 
+## Mode selection and automatic projections
+
+- osu! exposes separate official 4K and 7K PP and global rank through
+  `statistics.variants`. The profile selector uses the matching snapshot
+  and filters both providers' play rows to the same key count.
+- Quaver's documented public [single-map route](https://wiki.quavergame.com/docs/api/web)
+  returned chart bytes matching the score's map MD5. The authenticated v2
+  download route returned HTTP 401.
+- All 25 imported osu!mania plays and 50 imported Quaver plays for this
+  profile have both cross-game projections. The best-play responses
+  contained only 4K plays. A synthetic 7K chart at 1.20× passed through
+  rosu-pp, Quaver.API, and MinaCalc.
+
 ## Primary references
 
 - [osu! API v2](https://osu.ppy.sh/docs/index.html)

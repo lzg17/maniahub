@@ -1,5 +1,3 @@
-const filters = document.querySelector(".play-filters");
-
-if (filters) {
-  filters.addEventListener("change", () => filters.requestSubmit());
+for (const form of document.querySelectorAll("form[data-auto-submit]")) {
+  form.addEventListener("change", () => form.requestSubmit());
 }

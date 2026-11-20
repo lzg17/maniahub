@@ -1,6 +1,6 @@
 import unittest
 
-from comparisons import mania_notes, mina_rows
+from comparisons import mania_notes, mina_rows, osu_chart_from_notes, quaver_score_rate, score_rate
 
 
 HEADER = b"""osu file format v14
@@ -26,3 +26,17 @@ class ConversionTests(unittest.TestCase):
             mania_notes(HEADER + b"192,192,400,128,0,400:0:0:0:0:")
         with self.assertRaisesRegex(ValueError, "native 4K"):
             mania_notes(HEADER.replace(b"Mode: 3", b"Mode: 0") + b"64,192,400,1,0")
+
+    def test_round_trips_every_seven_key_lane_and_hold(self):
+        notes = [(400, lane, 650 if lane == 3 else None) for lane in range(7)]
+        self.assertEqual(mania_notes(osu_chart_from_notes(notes, 7), 7), notes)
+        self.assertEqual(mina_rows(notes), [(0b1111111, 0.4)])
+
+    def test_score_rate_uses_provider_settings_and_skips_chart_changing_mods(self):
+        self.assertEqual(score_rate([{"acronym": "CL"}, {"acronym": "DT"}]), 1.5)
+        self.assertEqual(score_rate([{"acronym": "DT", "settings": {"speed_change": 1.2}}]), 1.2)
+        self.assertEqual(score_rate([{"acronym": "HT"}]), 0.75)
+        self.assertIsNone(score_rate([{"acronym": "RD"}]))
+        self.assertEqual(quaver_score_rate(1 << 33), 1.05)
+        self.assertEqual(quaver_score_rate((1 << 26) | 1), 0.75)
+        self.assertIsNone(quaver_score_rate(1 << 22))

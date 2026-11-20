@@ -1,0 +1,7 @@
+[package]
+name = "maniahub-osu"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rosu-pp = "=4.0.1"

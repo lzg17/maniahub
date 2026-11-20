@@ -15,9 +15,10 @@ python3 maniahub.py serve
 ```
 
 Open [the local profile](http://127.0.0.1:8000/u/zxuu). The importer stores
-official stats and best scores and attempts to cache a native 4K chart.
+official stats and best scores and caches charts for eligible 4K and 7K plays.
 The local web server reads SQLite without contacting game services.
-The best-plays table combines imported osu!mania and Quaver scores. Tick games
+The 4K/7K selector changes the osu!mania and Quaver rank cards and the plays
+table together. The best-plays table combines imported osu!mania and Quaver scores. Tick games
 to include and sort by highest PP, Quaver rating, or Etterna SSR. Changes apply
 automatically. Plays without
 the selected metric appear last. Saved projections appear in the same row.
@@ -28,13 +29,16 @@ Quaver refreshes also save official 4K and 7K account stats. Use
 account rating and rank when the linked profile is available.
 The bundled server is for local development.
 
-## Calculate the first chart comparison
+## Configure automatic chart comparisons
 
-The comparison uses fixed scenarios at 1.00×. Quaver receives the chart via
-its osu! converter and rates a passed play at 98.00% Quaver accuracy.
-MinaCalc v527 receives tap and hold starts as chord masks and evaluates an
-SSR score goal of 93.00%. Only native 4K charts without gameplay mods show
-these projections. osu! Classic plays also qualify.
+The import commands calculate projections after saving the native scores.
+They reuse completed calculations by chart hash, rate, target assumptions,
+and calculator version. Quaver rates a passed play at 98.00% Quaver accuracy.
+MinaCalc v527 receives tap and hold starts as chord masks and evaluates a
+93.00% SSR score goal. Quaver-to-osu! uses rosu-pp, lazer scoring, OD 8, and
+a 98.00% target accuracy. These projections use the play's speed mod when
+supported. Plays with unsupported chart-changing mods retain their native
+rating. Quaver chart downloads must match the score's map hash.
 
 Use .NET 8 with [Quaver.API](https://github.com/Quaver/Quaver.API) checked out
 at `14f39cc9331d025470aa153a96fa33c130fe8e15`. Build the adapter.
@@ -48,19 +52,24 @@ Use [minacalc-rs](https://github.com/Glubus/minacalc-rs) checked out at
 with Rust, C++20 and libclang. From that upstream checkout, run
 `cargo build --locked --release -p minacalc-bindings`.
 
-From ManiaHub, run the comparison. Set the MinaCalc paths to the upstream
-checkout. Both calculator flags can also be run separately.
+Build the osu! projection adapter from ManiaHub.
 
 ```sh
-PYTHONPATH=/absolute/path/to/minacalc-rs/bindings/python/src \
-MINACALC_LIBRARY_PATH=/absolute/path/to/minacalc-rs/target/release/libminacalc_bindings.so \
-python3 maniahub.py compare --beatmap-id 5203925 \
-  --quaver-dll data/calculators/quaver/QuaverCalculator.dll --etterna
+cargo build --locked --release --manifest-path calculators/osu/Cargo.toml
+install calculators/osu/target/release/maniahub-osu data/calculators/maniahub-osu
 ```
 
-Reload the local profile to see the saved projections inline on the play's row.
-The page reads saved projections from SQLite. Test chart conversion and sorting with
-`python3 -m unittest discover -s tests`.
+For MinaCalc, place the upstream `minacalc` Python package directory and
+`libminacalc_bindings.so` in `data/calculators/mina`. You can also set
+`PYTHONPATH` and `MINACALC_LIBRARY_PATH` to point directly to the builds.
+The Quaver adapter uses the system `dotnet` or a runtime under
+`data/calculators/dotnet`. Override its paths with `MANIAHUB_DOTNET` and
+`MANIAHUB_QUAVER_DLL` if needed. For the osu! worker, use
+`MANIAHUB_OSU_CALCULATOR` to override the default binary path.
+
+Run the import commands again to backfill an existing profile. Both the
+chart cache and calculated values stay in SQLite. Test chart conversion and
+sorting with `python3 -m unittest discover -s tests`.
 
 ## First release
 
