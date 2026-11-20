@@ -1,11 +1,12 @@
 from contextlib import closing
 from hashlib import sha1
 from pathlib import Path
+from struct import pack
 from tempfile import TemporaryDirectory
 import unittest
 
 from comparisons import mania_notes
-from etterna_charts import index_songs, simfile_charts
+from etterna_charts import index_songs, index_uploaded_batch, simfile_charts
 from etterna_local import resolve_local_charts
 from maniahub import ROOT, connect
 
@@ -53,3 +54,38 @@ class EtternaChartTests(unittest.TestCase):
             db.executescript((ROOT / "schema.sql").read_text())
             self.assertEqual(index_songs(db, songs), 1)
             self.assertIsNone(db.execute("SELECT chart_sha256 FROM etterna_chart_catalog").fetchone()[0])
+
+    def test_folder_batch_only_retains_matches_for_the_uploading_profile(self):
+        with closing(connect(":memory:")) as db:
+            db.executescript((ROOT / "schema.sql").read_text())
+            with db:
+                for player, ident in (("first", 1), ("second", 2)):
+                    db.execute("INSERT INTO profiles VALUES (?, ?, ?, NULL, NULL, '2026-11-20')",
+                               (player, ident, player))
+                    db.execute("""
+                        INSERT INTO etterna_scores VALUES
+                        (?, 4, 'score', ?, 'Example', 'Challenge', .96, 1, 25, NULL, NULL)
+                    """, (player, KEY))
+            unrelated = SIMFILE.replace(b"1000", b"0001")
+            batch = b"".join(pack(">I", len(chart)) + chart for chart in (unrelated, SIMFILE))
+            self.assertEqual(index_uploaded_batch(db, "first", batch), 1)
+            resolve_local_charts(db, "first", 4, ROOT / "data/etterna-charts")
+            resolve_local_charts(db, "second", 4, ROOT / "data/etterna-charts")
+            first, second = db.execute("SELECT chart_sha256 FROM etterna_scores ORDER BY profile_slug").fetchall()
+            self.assertIsNotNone(first[0])
+            self.assertIsNone(second[0])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM etterna_chart_files").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM etterna_chart_catalog").fetchone()[0], 0)
+
+    def test_folder_batch_rejects_a_truncated_file(self):
+        with closing(connect(":memory:")) as db:
+            db.executescript((ROOT / "schema.sql").read_text())
+            with db:
+                db.execute("INSERT INTO profiles VALUES ('test', 1, 'Test', NULL, NULL, '2026-11-20')")
+                db.execute("""
+                    INSERT INTO etterna_scores VALUES
+                    ('test', 4, 'score', ?, 'Example', 'Challenge', .96, 1, 25, NULL, NULL)
+                """, (KEY,))
+            with self.assertRaisesRegex(ValueError, "Invalid chart upload size"):
+                index_uploaded_batch(db, "test", pack(">I", len(SIMFILE)) + SIMFILE[:-1])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM etterna_chart_files").fetchone()[0], 0)

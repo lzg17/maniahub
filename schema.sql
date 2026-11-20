@@ -144,6 +144,14 @@ CREATE TABLE IF NOT EXISTS etterna_chart_catalog (
     PRIMARY KEY (key_count, chart_key)
 );
 
+CREATE TABLE IF NOT EXISTS etterna_uploaded_charts (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    chart_key TEXT NOT NULL,
+    chart_sha256 TEXT REFERENCES etterna_chart_files(sha256),
+    PRIMARY KEY (profile_slug, key_count, chart_key)
+);
+
 CREATE TABLE IF NOT EXISTS chart_layouts (
     chart_sha256 TEXT PRIMARY KEY,
     layout_sha256 TEXT NOT NULL

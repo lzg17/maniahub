@@ -59,8 +59,14 @@ outside the repository or in the ignored `data/` directory. Imported rows
 are visible on the hub profile, so keep the instance private if the scores
 should stay private.
 
-The XML contains scores and chart keys. Index the existing Etterna
-`Songs` library or an extracted pack directory on the host.
+The XML contains scores and chart keys. The local profile editor can
+select a `Songs` folder or extracted pack on the browser's device.
+It sends batches of native chart files, retains converted matches only
+for that profile, and recalculates the selected mode. Audio, artwork,
+and files unrelated to chart parsing stay on the device.
+
+Operators can also index an Etterna `Songs` folder or extracted packs
+already on the host.
 
 ```sh
 python3 maniahub.py index-etterna-charts --songs /path/to/Etterna/Songs --slug zxuu

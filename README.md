@@ -12,8 +12,9 @@ ManiaHub is a browser-based profile hub for osu!mania, Quaver, and Etterna. A sh
 In the current preview, the profile operator can upload an Etterna save from the Etterna card. **Recalculate profile** then checks all imported plays for that mode and refreshes the projected account ratings and ranks. Etterna plays retain their native SSR when the site lacks the source chart needed for another game's calculator.
 
 The hub reads every best-score page the providers expose. The plays table
-shows the selected key mode. ManiaHub can index native Etterna song packs
-on the host so matching charts are available to players automatically.
+shows the selected key mode. In the local preview, after importing your
+Etterna save, choose your **Etterna Songs folder** from the Etterna card.
+ManiaHub matches native charts and fills in the other ratings automatically.
 
 ## Hosting
 

@@ -29,7 +29,7 @@ from comparisons import (
     ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
-from etterna_charts import index_songs
+from etterna_charts import MAX_SIMFILE_BATCH, index_songs, index_uploaded_batch
 from etterna_local import (
     MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream,
     recalculate_local_charts, resolve_local_charts,
@@ -594,6 +594,8 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
     rank = f"#{osu_stats['global_rank']:,}" if osu_stats and osu_stats["global_rank"] else "—"
     estimates = estimates or {}
     ranks = ranks or {}
+    counts = projection_coverage(plays)
+    missing = counts["missing_etterna_charts"]
 
     def projected_summary(game):
         if game not in estimates:
@@ -653,6 +655,17 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
                 <p role="status" hidden></p>
               </div>"""
             status = status + picker if snapshot else picker
+        elif provider == "etterna" and upload_token and missing and snapshot and snapshot.get("local_imported"):
+            folder_path = f"/u/{profile['slug']}/etterna-songs?keys={keys}"
+            recalculate_path = f"/u/{profile['slug']}/recalculate?keys={keys}"
+            status += f"""<div class="etterna-upload profile-action" data-action-path="{escape(folder_path)}"
+                                data-action-token="{escape(upload_token)}"
+                                data-recalculate-path="{escape(recalculate_path)}">
+              <button type="button">Choose Etterna Songs folder</button>
+              <input type="file" webkitdirectory multiple hidden>
+              <p>Only chart files are sent. Audio and artwork stay on your device.</p>
+              <p role="status" hidden></p>
+            </div>"""
         cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
                      f'{status}{detail}{projected_summary(provider)}</article>')
 
@@ -704,8 +717,6 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
           <button type="button">Recalculate profile</button>
           <p role="status" hidden></p>
         </div>"""
-    counts = projection_coverage(plays)
-    missing = counts["missing_etterna_charts"]
     coverage = ""
     if counts["complete"] < counts["plays"]:
         note = (f' Chart data unavailable for {missing:,} Etterna '
@@ -798,7 +809,9 @@ def serve(args):
 
         def do_POST(self):
             target = urlsplit(self.path)
-            match = re.fullmatch(r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|recalculate)", target.path)
+            match = re.fullmatch(
+                r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|etterna-songs|recalculate)", target.path
+            )
             if not match:
                 self.send_json(404, {"error": "Profile action unavailable."})
                 return
@@ -823,9 +836,11 @@ def serve(args):
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
-            if action == "etterna-import" and (not 0 < length <= MAX_PROFILE_SIZE
-                                             or self.headers.get_content_type() != "application/octet-stream"):
-                self.send_json(413, {"error": "Choose a valid Etterna save up to 64 MB."})
+            limit = MAX_SIMFILE_BATCH if action == "etterna-songs" else MAX_PROFILE_SIZE
+            if action != "recalculate" and (not 0 < length <= limit
+                                           or self.headers.get_content_type() != "application/octet-stream"):
+                message = "Invalid chart batch." if action == "etterna-songs" else "Choose an Etterna save up to 64 MB."
+                self.send_json(413, {"error": message})
                 return
             if action == "recalculate" and length != 0:
                 self.send_json(400, {"error": "This action does not accept an uploaded file."})
@@ -840,6 +855,8 @@ def serve(args):
                 with closing(connect(args.database)) as db:
                     if action == "recalculate":
                         result = recalculate_profile(db, slug, int(keys), args.etterna_charts_dir)
+                    elif action == "etterna-songs":
+                        result = {"matched": index_uploaded_batch(db, slug, content)}
                     else:
                         profile = read_profile_stream(BytesIO(content))
                         count, _ = import_local_profile(db, slug, int(keys), profile)
