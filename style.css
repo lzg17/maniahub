@@ -48,7 +48,7 @@ a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
 .projected-account dl { margin-block: .65rem; }
 .projected-account p { margin-bottom: 0; }
 .etterna-upload { margin-block: 1rem; }
-.etterna-upload button {
+.profile-action button, .profile-search :is(input, button) {
   border: 1px solid var(--line);
   border-radius: .4rem;
   padding: .55rem .8rem;
@@ -57,8 +57,13 @@ a:focus-visible { outline: 2px solid #fff; outline-offset: 4px; }
   font: inherit;
   cursor: pointer;
 }
-.etterna-upload button:disabled { cursor: wait; opacity: .65; }
-.etterna-upload p { margin: .5rem 0; }
+.profile-action button:disabled { cursor: wait; opacity: .65; }
+.profile-action p { margin: .5rem 0; }
+.profile-recalculate { margin-inline-start: auto; }
+.profile-recalculate [role="status"] { font-size: .875rem; }
+.coverage { margin: 0 1.2rem 1rem; }
+.profile-search { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; }
+.profile-search input { cursor: text; }
 dl { display: flex; flex-wrap: wrap; gap: 1.1rem; }
 dt { font-size: .875rem; }
 dd { margin: .35rem 0 0; font-weight: 700; font-size: 1.3rem; }

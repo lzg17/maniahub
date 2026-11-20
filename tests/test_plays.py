@@ -28,3 +28,16 @@ class PlaySortingTests(unittest.TestCase):
         page = render_profile(profile, {}, [play], {"quaver"}, "pp", {}, 7, None)
         self.assertIn('<option value="7" selected>7K</option>', page)
         self.assertIn('name="keys" value="7"', page)
+
+    def test_local_etterna_import_enables_a_profile_action_without_a_chart_picker(self):
+        profile = {"username": "Test", "slug": "test", "osu_id": 7}
+        stats = {"etterna": {"rating": 20, "global_rank": None, "play_count": 1,
+                            "local": True, "local_imported": True}}
+        page = render_profile(profile, {}, [], {"etterna"}, "pp", stats, 4, None,
+                              upload_token="local-test-token")
+        self.assertIn('data-action-path="/u/test/recalculate?keys=4"', page)
+        self.assertIn("Recalculate profile", page)
+        self.assertIn(">Etterna</h2>", page)
+        self.assertNotIn('type="file"', page)
+        public = render_profile(profile, {}, [], {"etterna"}, "pp", stats, 4, None)
+        self.assertNotIn("Recalculate profile", public)

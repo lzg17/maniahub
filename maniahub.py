@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import cache
 from hashlib import md5, sha256
 from hmac import compare_digest
@@ -18,6 +18,7 @@ from secrets import token_urlsafe
 import sqlite3
 import subprocess
 import sys
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -28,13 +29,14 @@ from comparisons import (
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
 from etterna_local import (
-    MAX_CHART_SIZE, MAX_PROFILE_SIZE, import_local_profile, pair_local_chart, read_profile,
-    read_profile_stream, recalculate_local_charts,
+    MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream,
+    recalculate_local_charts, resolve_local_charts,
 )
 from leaderboard import rank_sample
 
 
 ROOT = Path(__file__).resolve().parent
+ETTERNA_LIBRARY = ROOT / "data/etterna-charts"
 OSU = "https://osu.ppy.sh"
 QUAVER = "https://api.quavergame.com"
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -161,11 +163,12 @@ def import_profile(args):
         project_osu_scores(db, args.slug)
 
 
-def project_osu_scores(db, slug):
+def project_osu_scores(db, slug, keys=None):
     scores = db.execute("""
         SELECT beatmap_id, key_count, mods FROM osu_scores
         WHERE profile_slug = ? AND key_count IN (4, 7) AND beatmap_id IS NOT NULL
-    """, (slug,)).fetchall()
+          AND (? IS NULL OR key_count = ?)
+    """, (slug, keys, keys)).fetchall()
     scenarios = {}
     for score in scores:
         rate = score_rate(json.loads(score["mods"]))
@@ -258,12 +261,13 @@ def import_quaver(args):
         project_quaver_scores(db, args.slug)
 
 
-def project_quaver_scores(db, slug):
+def project_quaver_scores(db, slug, keys=None):
     scenarios = db.execute("""
         SELECT DISTINCT s.map_id, s.key_count, src.map_md5, src.rate
         FROM quaver_scores s JOIN quaver_score_charts src USING (profile_slug, score_id)
         WHERE s.profile_slug = ? AND s.map_id IS NOT NULL AND src.rate IS NOT NULL
-    """, (slug,)).fetchall()
+          AND (? IS NULL OR s.key_count = ?)
+    """, (slug, keys, keys)).fetchall()
     completed = 0
     for scenario in scenarios:
         map_id, keys, chart_md5, rate = scenario
@@ -470,15 +474,19 @@ def profile_stats(db, slug, keys):
     return osu, linked, official
 
 
-def refresh_projected_ranks(db, slug, modes=(4, 7), games=GAMES):
+def refresh_projected_ranks(db, slug, modes=(4, 7), *, reuse_current=False):
     if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
         raise ValueError("This hub profile does not exist.")
     token = None
+    fresh_after = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(timespec="seconds")
     for keys in modes:
         plays = load_plays(db, slug, keys)
         _, _, official = profile_stats(db, slug, keys)
         for game, (rating, _, _) in account_estimates(plays, official).items():
-            if game not in games:
+            if reuse_current and db.execute("""
+                SELECT 1 FROM projected_ranks WHERE profile_slug = ? AND key_count = ?
+                AND game = ? AND rating = ? AND sampled_at >= ?
+            """, (slug, keys, game, rating, fresh_after)).fetchone():
                 continue
             try:
                 if game == "osu" and token is None:
@@ -494,6 +502,25 @@ def refresh_projected_ranks(db, slug, modes=(4, 7), games=GAMES):
                                (slug, keys, game, rating, *ranks,
                                 datetime.now(timezone.utc).isoformat(timespec="seconds")))
                 print(f"{GAMES[game]} {keys}K: {rating:,.2f}, rank {rank_text(ranks)}.")
+
+
+def recalculate_profile(db, slug, keys, library):
+    if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
+        raise ValueError("This hub profile does not exist.")
+    project_osu_scores(db, slug, keys)
+    project_quaver_scores(db, slug, keys)
+    resolve_local_charts(db, slug, keys, library)
+    recalculate_local_charts(db, slug, keys)
+    refresh_projected_ranks(db, slug, modes=(keys,), reuse_current=True)
+    return projection_coverage(load_plays(db, slug, keys))
+
+
+def projection_coverage(plays):
+    complete = sum(len(play["projected"]) == 2 for play in plays)
+    missing_etterna_charts = sum(
+        play["game"] == "etterna" and not play["chart_sha256"] for play in plays
+    )
+    return {"complete": complete, "plays": len(plays), "missing_etterna_charts": missing_etterna_charts}
 
 
 def rank_text(ranks):
@@ -563,19 +590,13 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             status = "<p>Account stats unavailable from EtternaOnline.</p>"
         else:
             status = "<p>Account stats pending.</p>"
-        if provider == "etterna" and upload_token:
+        if provider == "etterna" and upload_token and not (snapshot and snapshot.get("local_imported")):
             upload_path = f"/u/{profile['slug']}/etterna-import?keys={keys}"
-            charts = snapshot and snapshot.get("local_imported")
-            label = "Add charts and recalculate" if charts else "Upload Etterna save"
-            accept = ".osu" if charts else ".xml,.gz"
-            multiple = " multiple" if charts else ""
-            instructions = ("Choose matching .osu charts named by their Etterna chart keys." if charts
-                            else f"Choose Etterna.xml or Etterna.xml.gz for {keys}K.")
-            picker = f"""<div class="etterna-upload" data-upload-path="{escape(upload_path)}"
-                              data-upload-token="{escape(upload_token)}" data-upload-kind="{"charts" if charts else "save"}">
-                <button type="button">{label}</button>
-                <input type="file" accept="{accept}"{multiple} hidden>
-                <p>{instructions}</p>
+            picker = f"""<div class="etterna-upload profile-action" data-action-path="{escape(upload_path)}"
+                              data-action-token="{escape(upload_token)}">
+                <button type="button">Upload Etterna save</button>
+                <input type="file" accept=".xml,.gz" hidden>
+                <p>Choose Etterna.xml or Etterna.xml.gz for {keys}K.</p>
                 <p role="status" hidden></p>
               </div>"""
             status = status + picker if snapshot else picker
@@ -587,8 +608,6 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
         title = escape(play["title"] or "Untitled chart")
         if play["url"]:
             title = f'<a href="{escape(play["url"])}">{title}</a>'
-        elif play["game"] == "etterna" and play.get("chart_key"):
-            title = f'<abbr title="{escape(play["chart_key"])}">{title}</abbr>'
         difficulty = escape(play["difficulty"] or "")
         key_label = f"{play['key_count']:g}K" if play["key_count"] else "—"
         accuracy = f"{play['accuracy']:.2%}" if play["accuracy"] is not None else "—"
@@ -599,7 +618,9 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             if column in play["projected"]:
                 tooltip = f' title="Projected at {escape(ASSUMPTIONS[column])} · {play["rate"]:.2f}×"'
             if value is None:
-                tooltip = ' title="No calculation available for this play."'
+                reason = ("Etterna chart unavailable to this site." if play["game"] == "etterna"
+                          and not play["chart_sha256"] else "No calculation available for this play.")
+                tooltip = f' title="{reason}"'
             metrics.append(f"<td{tooltip}>{'—' if value is None else f'{value:,.2f}'}</td>")
         rows.append(f'<tr><td>{GAMES[play["game"]]}</td><td>{title}<span>{difficulty}</span></td>'
                     f'<td>{key_label}</td><td>{escape(play["mods"]) or "—"}</td><td>{accuracy}</td>'
@@ -622,6 +643,17 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
                           for game in GAMES if game in selected)
     mode_options = "".join(f'<option value="{mode}"{" selected" if mode == keys else ""}>{mode}K</option>'
                            for mode in (4, 7))
+    recalculate = ""
+    if upload_token and linked_stats.get("etterna", {}).get("local_imported"):
+        path = f"/u/{profile['slug']}/recalculate?keys={keys}"
+        recalculate = f"""<div class="profile-recalculate profile-action" data-action-path="{escape(path)}"
+                                data-action-token="{escape(upload_token)}">
+          <button type="button">Recalculate profile</button>
+          <p role="status" hidden></p>
+        </div>"""
+    missing = projection_coverage(plays)["missing_etterna_charts"]
+    coverage = (f'<p class="coverage">Chart data unavailable for {missing:,} Etterna '
+                f'{"play" if missing == 1 else "plays"}.</p>' if missing else "")
     heading = f"""
       <div class="profile-heading"><h1>{name}</h1>
         <form data-auto-submit method="get">
@@ -629,10 +661,12 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
           <input type="hidden" name="sort" value="{metric}">{game_fields}
           <label class="mode-picker">Key mode <select name="keys">{mode_options}</select></label>
         </form>
+        {recalculate}
       </div>"""
     return page(name, heading + f"""
       <section class="games" aria-label="Game profiles">{''.join(cards)}</section>
       <section class="plays" id="plays"><h2>Best plays</h2>
+        {coverage}
         <form class="play-filters" data-auto-submit method="get" action="#plays">
           <input type="hidden" name="filter" value="1">
           <input type="hidden" name="keys" value="{keys}">
@@ -667,6 +701,7 @@ def serve(args):
            for name in ("play-filters.js", "etterna-upload.js")},
     }
     upload_token = token_urlsafe(32)
+    refresh_lock = Lock()
 
     def loopback(host):
         if host == "localhost":
@@ -705,11 +740,11 @@ def serve(args):
 
         def do_POST(self):
             target = urlsplit(self.path)
-            match = re.fullmatch(r"/u/([a-z0-9][a-z0-9-]{0,63})/etterna-import", target.path)
+            match = re.fullmatch(r"/u/([a-z0-9][a-z0-9-]{0,63})/(etterna-import|recalculate)", target.path)
             if not match:
-                self.send_json(404, {"error": "Upload route unavailable."})
+                self.send_json(404, {"error": "Profile action unavailable."})
                 return
-            slug = match[1]
+            slug, action = match.groups()
             origin = self.headers.get("Origin", "")
             try:
                 browser_origin = urlsplit(origin)
@@ -719,55 +754,51 @@ def serve(args):
             candidate = self.headers.get("X-Maniahub-Upload", "")
             if not (self.upload_allowed() and authorized_origin
                     and compare_digest(candidate.encode(), upload_token.encode())):
-                self.send_json(403, {"error": "The upload is only available in the local profile preview."})
+                self.send_json(403, {"error": "Editing is only available in the local preview."})
                 return
             query = parse_qs(target.query)
             keys = query.get("keys", [""])[0]
-            action = query.get("action", ["save"])[0]
-            if keys not in ("4", "7") or action not in ("save", "pair", "calculate"):
+            if keys not in ("4", "7"):
                 self.send_json(400, {"error": "Choose the 4K or 7K mode for this import."})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 length = 0
-            limit = MAX_CHART_SIZE if action == "pair" else MAX_PROFILE_SIZE
-            if action != "calculate" and (not 0 < length <= limit
-                                          or self.headers.get_content_type() != "application/octet-stream"):
-                self.send_json(413, {"error": f"Choose a valid file up to {limit // (1024 * 1024)} MB."})
+            if action == "etterna-import" and (not 0 < length <= MAX_PROFILE_SIZE
+                                             or self.headers.get_content_type() != "application/octet-stream"):
+                self.send_json(413, {"error": "Choose a valid Etterna save up to 64 MB."})
                 return
-            if action == "calculate" and length != 0:
+            if action == "recalculate" and length != 0:
                 self.send_json(400, {"error": "This action does not accept an uploaded file."})
+                return
+            if not refresh_lock.acquire(blocking=False):
+                self.send_json(409, {"error": "Another profile update is running. Try again shortly."})
                 return
             try:
                 content = self.rfile.read(length)
                 if len(content) != length:
                     raise ValueError("The upload did not finish.")
                 with closing(connect(args.database)) as db:
-                    if action == "pair":
-                        pair_local_chart(db, slug, int(keys), query.get("name", [""])[0], content)
-                        self.send_json(200, {"paired": True})
-                        return
-                    if action == "calculate":
-                        count, total = recalculate_local_charts(db, slug, int(keys))
+                    if action == "recalculate":
+                        result = recalculate_profile(db, slug, int(keys), args.etterna_charts_dir)
                     else:
                         profile = read_profile_stream(BytesIO(content))
                         count, _ = import_local_profile(db, slug, int(keys), profile)
-                        total = count
+                        resolve_local_charts(db, slug, int(keys), args.etterna_charts_dir)
+                        recalculate_local_charts(db, slug, int(keys))
+                        refresh_projected_ranks(db, slug, modes=(int(keys),), reuse_current=True)
+                        result = {"count": count}
             except (EOFError, OSError, ValueError) as error:
-                message = str(error) if type(error) is ValueError else "Could not read the uploaded Etterna save."
+                message = str(error) if type(error) is ValueError else "Could not finish the profile update."
                 self.send_json(400, {"error": message})
                 return
             except sqlite3.Error:
-                self.send_json(503, {"error": "Could not save the Etterna plays. Try again."})
+                self.send_json(503, {"error": "Could not update the profile. Try again."})
                 return
-            try:
-                with closing(connect(args.database)) as db:
-                    games = ("etterna",) if action == "save" else ("osu", "quaver", "etterna")
-                    refresh_projected_ranks(db, slug, modes=(int(keys),), games=games)
-            except sqlite3.Error:
-                print("Could not update the Etterna rank after saving the upload.", file=sys.stderr)
-            self.send_json(200, {"count": count, "total": total})
+            finally:
+                refresh_lock.release()
+            self.send_json(200, result)
 
         def do_GET(self):
             request_url = urlsplit(self.path)
@@ -778,12 +809,25 @@ def serve(args):
             with closing(connect(args.database)) as db, db:
                 db.execute("BEGIN")
                 if path == "/":
-                    profiles = db.execute("SELECT slug, username FROM profiles ORDER BY slug")
+                    search = parse_qs(request_url.query).get("q", [""])[0].strip()[:64]
+                    profiles = db.execute("""
+                        SELECT slug, username FROM profiles
+                        WHERE instr(lower(username), lower(?)) > 0 OR instr(slug, lower(?)) > 0
+                        ORDER BY slug
+                    """, (search, search)) if search else db.execute(
+                        "SELECT slug, username FROM profiles ORDER BY slug"
+                    )
                     items = "".join(f'<li><a href="/u/{row["slug"]}">{escape(row["username"])}</a></li>'
                                     for row in profiles)
-                    body = "<h1>Player profiles</h1>" + (
+                    body = f"""<h1>Player profiles</h1>
+                      <p>Find players and compare their osu!mania, Quaver, and Etterna ratings.</p>
+                      <form class="profile-search" method="get">
+                        <label for="player-search">Player name</label>
+                        <input id="player-search" type="search" name="q" maxlength="64" value="{escape(search)}">
+                        <button type="submit">Search</button>
+                      </form>""" + (
                         f'<ul class="profile-list">{items}</ul>' if items
-                        else "<p>No profiles have been imported yet.</p>"
+                        else ("<p>No matching profiles.</p>" if search else "<p>No player profiles yet.</p>")
                     )
                     self.send_content(200, page("Player profiles", body).encode())
                     return
@@ -856,6 +900,7 @@ def main():
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8000)
     web.add_argument("--disable-local-import", action="store_true")
+    web.add_argument("--etterna-charts-dir", type=Path, default=ETTERNA_LIBRARY)
     args = parser.parse_args()
     try:
         if args.command == "import-osu":

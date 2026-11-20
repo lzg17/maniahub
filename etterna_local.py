@@ -135,20 +135,36 @@ def checked_chart(content, keys):
     return {"content": content, "sha256": sha256(content).hexdigest()}
 
 
-def pair_local_chart(db, slug, keys, filename, content):
-    if not filename.lower().endswith(".osu") or not CHART_KEY.fullmatch(filename[:-4]):
-        raise ValueError("Name each .osu chart with its Etterna chart key.")
-    chart_key = filename[:-4]
-    chart = checked_chart(content, keys)
+def resolve_local_charts(db, slug, keys, library):
+    """Associate missing Etterna chart keys with the site's managed chart library."""
+    pending = db.execute("""
+        SELECT DISTINCT s.chart_key FROM etterna_scores s
+        LEFT JOIN etterna_chart_files c ON s.chart_sha256 = c.sha256
+        WHERE s.profile_slug = ? AND s.key_count = ? AND c.sha256 IS NULL
+    """, (slug, keys)).fetchall()
+    for (chart_key,) in pending:
+        if not CHART_KEY.fullmatch(chart_key):
+            continue
+        path = library / f"{chart_key}.osu"
+        if not path.is_file():
+            continue
+        try:
+            with path.open("rb") as source:
+                chart = checked_chart(source.read(MAX_CHART_SIZE + 1), keys)
+        except (OSError, ValueError):
+            print(f"Etterna chart {chart_key}: library file could not be read.", file=sys.stderr)
+            continue
+        save_pairing(db, slug, keys, chart_key, chart)
+
+
+def save_pairing(db, slug, keys, chart_key, chart):
     with db:
-        updated = db.execute("""
-            UPDATE etterna_scores SET chart_sha256 = ?
-            WHERE profile_slug = ? AND key_count = ? AND lower(chart_key) = lower(?)
-        """, (chart["sha256"], slug, keys, chart_key))
-        if not updated.rowcount:
-            raise ValueError("This chart key does not match an imported play in this mode.")
         db.execute("INSERT OR IGNORE INTO etterna_chart_files VALUES (?, ?)",
                    (chart["sha256"], chart["content"]))
+        db.execute("""
+            UPDATE etterna_scores SET chart_sha256 = ?
+            WHERE profile_slug = ? AND key_count = ? AND chart_key = ?
+        """, (chart["sha256"], slug, keys, chart_key))
 
 
 def recalculate_local_charts(db, slug, keys):
