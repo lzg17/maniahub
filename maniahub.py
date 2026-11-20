@@ -26,7 +26,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from account_projections import account_estimates
-from accuracy import classic_accuracy, percent_text
+from accuracy import classic_accuracy, display_percent, percent_text
 from comparisons import (
     OSU_VERSION, QUAVER_VERSION, VERSIONS, calculate, mania_notes, quaver_score_rate,
     recalculate_score, run_quaver, score_rate,
@@ -633,14 +633,15 @@ def accuracy_cell(play):
     source = play.get("accuracy_text")
     if source is None and play["accuracy"] is not None:
         source = percent_text(play["accuracy"])
+    source_display = display_percent(source.removesuffix("%"), fraction=False) if source else None
     classic = play.get("classic_accuracy")
     if classic is None:
-        return f"<td>{escape(source or '—')}</td>"
+        return f"<td>{source_display or '—'}</td>"
     numerator, denominator = classic
     title = f"Classic accuracy · {numerator:,} of {denominator:,} judgement points"
-    if source is not None:
-        title += f" · Modern API accuracy {source}"
-    return f'<td title="{escape(title)}">{percent_text(numerator / denominator)}</td>'
+    if source_display is not None:
+        title += f" · Modern API accuracy {source_display}"
+    return f'<td title="{escape(title)}">{display_percent(Decimal(numerator) / denominator)}</td>'
 
 
 def render_profile(profile, links, plays, selected, metric, linked_stats, keys, osu_stats,
@@ -757,7 +758,7 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
             if estimate:
                 if "input" in estimate.keys():
                     basis = ("Recorded Quaver judgement counts mapped by tier" if column == "pp"
-                             else f"Calculated with source accuracy {percent_text(json.loads(estimate['input']))}")
+                             else f"Calculated with source accuracy {display_percent(json.loads(estimate['input']))}")
                 else:
                     basis = {"replay": "Replay tap timing with estimated hold outcomes",
                              "judgements": "Estimated from Etterna judgements and Wife accuracy",

@@ -1,4 +1,4 @@
-"""Format source accuracy without forcing it to two decimal places."""
+"""Preserve recorded accuracy for calculations and format it for display."""
 
 from decimal import Decimal
 
@@ -20,6 +20,11 @@ def percent_text(value, *, fraction=True):
     text = format(decimal, "f")
     whole, _, decimals = text.partition(".")
     return f"{whole}.{decimals.rstrip('0').ljust(2, '0')}%"
+
+
+def display_percent(value, *, fraction=True):
+    percent = Decimal(percent_text(value, fraction=fraction).removesuffix("%"))
+    return f"{percent:.2f}%"
 
 
 def classic_accuracy(statistics, mods):

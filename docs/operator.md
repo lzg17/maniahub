@@ -32,6 +32,26 @@ Quaver refreshes also save official 4K and 7K account stats. Use
 `python3 maniahub.py import-etterna --slug zxuu` to refresh public EtternaOnline
 account rating and rank when the linked profile is available.
 
+## Publish a read-only preview
+
+Import or refresh the profiles you intend to publish on the host. Run the
+preview on loopback with web imports disabled.
+
+```sh
+python3 maniahub.py serve --host 127.0.0.1 --port 8000 --disable-local-import
+```
+
+Keep the development server behind a reverse proxy and terminate HTTPS
+at the proxy. Forward requests for your chosen hostname to
+`127.0.0.1:8000`. Keep the database and calculator files outside the
+proxy's public document root. Check the home page and a profile in both
+key modes over HTTPS. Make sure the profile exposes only scores you intend
+to share.
+
+A public release with visitor-managed profiles and Etterna uploads needs
+production serving and authenticated profile ownership. Update the
+read-only preview's profiles through the operator CLI.
+
 ## Import a private Etterna profile
 
 On the local profile page, choose your key mode and click **Upload Etterna
