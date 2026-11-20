@@ -45,6 +45,12 @@ For each provider, test one public player and one representative 4K play. Record
   contained only 4K plays. A synthetic 7K chart at 1.20× passed through
   rosu-pp, Quaver.API, and MinaCalc.
 
+## Local Etterna scores and account projections
+
+- The [Etterna client profile serializer](https://github.com/etternagame/etterna/blob/2d706147cc4bcf95a8ceb24dc4f4129be207f803/src/Etterna/Models/Misc/XMLProfile.cpp) stores rated scores in `Etterna.xml`. Local import was tested with an upstream-format fixture, including gzip and a matched native 4K conversion. No private profile file was available on the project host.
+- Projected profile ratings are mode-specific. The osu!mania and Quaver estimates apply the published 0.95 weighting. Etterna uses the [client's skillset aggregation](https://github.com/etternagame/etterna/blob/2d706147cc4bcf95a8ceb24dc4f4129be207f803/src/Etterna/Singletons/ScoreManager.cpp#L874).
+- The current 4K projection uses 25 osu!mania plays and 50 Quaver plays. The osu!mania variant endpoint caps the returned leaderboard pages, so the display uses an observed rank band. Quaver and Etterna have nearby public results for the projected ratings.
+
 ## Primary references
 
 - [osu! API v2](https://osu.ppy.sh/docs/index.html)

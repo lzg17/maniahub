@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 import math
 import os
+from dataclasses import asdict
 from pathlib import Path
 import subprocess
 import sys
@@ -16,6 +17,7 @@ ETTERNA_VERSION = "MinaCalc v527 / minacalc-rs 99a9d6a2995e57f9e134b2175aecc337f
 OSU_VERSION = "rosu-pp 4.0.1"
 CONVERSION_VERSION = "osu-native-4k-v1"
 QUAVER_CONVERSION_VERSION = "quaver-native-v1"
+ETTERNA_CONVERSION_VERSION = "etterna-paired-osu-v1"
 ASSUMPTIONS = {
     "quaver": "98.00% Quaver accuracy",
     "etterna": "93.00% SSR score goal",
@@ -104,6 +106,20 @@ def mina_rows(notes):
     return [(mask, time / 1000) for time, mask in sorted(masks.items())]
 
 
+def chart_layout(notes, keys):
+    start = min(note[0] for note in notes)
+
+    def relative(time):
+        value = round(time - start, 6)
+        return int(value) if value == int(value) else value
+
+    normalized = sorted(
+        (relative(time), int(lane), -1 if end is None else relative(end))
+        for time, lane, end in notes
+    )
+    return sha256(json.dumps([keys, normalized], separators=(",", ":")).encode()).hexdigest()
+
+
 def run_quaver(content, extension, rate, dotnet=None, assembly=None):
     bundled_dotnet = CALCULATORS / "dotnet/dotnet"
     dotnet = dotnet or os.getenv("MANIAHUB_DOTNET") or (bundled_dotnet if bundled_dotnet.is_file() else "dotnet")
@@ -155,7 +171,7 @@ def osu_rating(notes, rate, keys):
     return float(result.stdout)
 
 
-def etterna_rating(notes, rate, keys):
+def etterna_skillsets(notes, rate, keys):
     bindings = CALCULATORS / "mina"
     if bindings.is_dir():
         os.environ.setdefault("MINACALC_LIBRARY_PATH", str(bindings / "libminacalc_bindings.so"))
@@ -164,34 +180,54 @@ def etterna_rating(notes, rate, keys):
     from minacalc import MinaCalcError, calc_at_rate
 
     try:
-        return calc_at_rate(mina_rows(notes), rate=rate, goal=0.93, keys=keys, mode="ssr").overall
+        return asdict(calc_at_rate(mina_rows(notes), rate=rate, goal=0.93, keys=keys, mode="ssr"))
     except MinaCalcError as error:
         raise ValueError("MinaCalc could not evaluate this chart.") from error
 
 
-def project_chart(db, chart, keys, rate, target, *, dotnet=None, assembly=None, load_notes=None):
+def project_chart(db, chart, keys, rate, target, *, dotnet=None, assembly=None, load_notes=None,
+                  source="osu"):
     if sha256(chart["content"]).hexdigest() != chart["sha256"]:
         raise ValueError("The cached chart does not match its stored hash.")
     goal, version = TARGETS[target]
-    table, conversion = (("quaver_projections", QUAVER_CONVERSION_VERSION) if load_notes is not None
-                         else ("projections", CONVERSION_VERSION))
+    table, conversion = {
+        "osu": ("projections", CONVERSION_VERSION),
+        "quaver": ("quaver_projections", QUAVER_CONVERSION_VERSION),
+        "etterna": ("etterna_projections", ETTERNA_CONVERSION_VERSION),
+    }[source]
     params = (chart["sha256"], target, rate, goal, version, conversion)
     saved = db.execute(f"""
         SELECT rating FROM {table} WHERE chart_sha256 = ? AND target = ? AND rate = ?
             AND goal = ? AND calculator_version = ? AND conversion_version = ?
     """, params).fetchone()
-    if saved is not None:
+    layout = db.execute("SELECT 1 FROM chart_layouts WHERE chart_sha256 = ?", (chart["sha256"],)).fetchone()
+    skillset_key = (chart["sha256"], rate, version, conversion)
+    have_skillsets = target != "etterna" or db.execute("""
+        SELECT 1 FROM projection_skillsets WHERE chart_sha256 = ? AND rate = ?
+            AND calculator_version = ? AND conversion_version = ?
+    """, skillset_key).fetchone() is not None
+    if saved is not None and layout and have_skillsets:
         return saved["rating"]
     notes = load_notes() if load_notes is not None else mania_notes(chart["content"], keys)
-    if target == "quaver":
+    skillsets = None
+    if saved is not None and have_skillsets:
+        value = saved["rating"]
+    elif target == "quaver":
         value = quaver_rating(chart["content"], notes, dotnet, assembly, rate)
     elif target == "pp":
         value = osu_rating(notes, rate, keys)
     else:
-        value = etterna_rating(notes, rate, keys)
+        skillsets = etterna_skillsets(notes, rate, keys)
+        value = skillsets["overall"]
     if not math.isfinite(value) or value < 0:
         raise ValueError(f"{target} returned an invalid rating.")
     with db:
+        if not layout:
+            db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)",
+                       (chart["sha256"], chart_layout(notes, keys)))
+        if skillsets is not None:
+            db.execute("INSERT OR REPLACE INTO projection_skillsets VALUES (?, ?, ?, ?, ?)",
+                       (*skillset_key, json.dumps(skillsets, allow_nan=False)))
         db.execute(f"""
             INSERT INTO {table} (chart_sha256, target, rate, goal, calculator_version,
                                      conversion_version, rating)

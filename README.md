@@ -22,11 +22,56 @@ table together. The best-plays table combines imported osu!mania and Quaver scor
 to include and sort by highest PP, Quaver rating, or Etterna SSR. Changes apply
 automatically. Plays without
 the selected metric appear last. Saved projections appear in the same row.
-Hover over a projected value to see the assumptions. Etterna score import is
-pending provider access.
+Hover over a projected value to see the assumptions. Private Etterna scores
+can be imported from a local profile file.
 Quaver refreshes also save official 4K and 7K account stats. Use
 `python3 maniahub.py import-etterna --slug zxuu` to refresh public EtternaOnline
 account rating and rank when the linked profile is available.
+
+## Import a private Etterna profile
+
+Copy `Etterna.xml` or `Etterna.xml.gz` from your local Etterna
+`Save/LocalProfiles/<profile-id>/` directory to the same host as ManiaHub.
+Confirm which key mode the file contains before importing. The XML format
+does not include a key count on each score. Run this for a 4K profile.
+
+```sh
+python3 maniahub.py import-etterna --slug zxuu --keys 4 --local-profile /path/to/Etterna.xml
+python3 maniahub.py refresh-ranks --slug zxuu
+```
+
+The local import only reads the file and saves normalized score fields in
+SQLite. It needs no password, cookies, or connection to EtternaOnline.
+It keeps a valid rated play per chart and rate, preferring current-version
+scores eligible for the Etterna skillset aggregate. Store the source file
+outside the repository or in the ignored `data/` directory. Imported rows
+are visible on the hub profile, so keep the instance private if the scores
+should stay private.
+
+The XML contains scores and chart keys. To calculate PP and Quaver rating
+for those rows, pass `--charts-dir /path/to/charts`. Provide equivalent
+native mania conversions named by the Etterna key, such as
+`X<40-hex-characters>.osu`. The importer checks the mode and uses the score's
+rate. The operator supplies the chart pairing. When no chart is paired,
+the native SSR and available native skillsets still import.
+
+## Projected account ratings and ranks
+
+The cards estimate performance for the selected key mode using the full
+imported pool, independent of the plays table's source filters. osu! and
+Quaver use 0.95 weighting with the best value per known chart layout.
+Where a native baseline is available, the estimate adds the change in
+weighted rating from the imported pool to the official total. This estimates
+the effect of adding plays while retaining the contribution from history
+outside the import. Etterna aggregates each of the seven skillsets and
+averages them, using up to two rated plays at distinct rates per chart.
+
+Converted charts are treated as eligible hypothetical plays. The estimates
+depend on the imported score coverage, converted accuracy assumptions,
+and which chart layouts can be matched. `refresh-ranks` samples public
+leaderboard pages, records the observed rank or range, and leaves scores
+on the host. It uses osu!mania and Quaver's mode-specific leaderboards and
+Etterna's 4K leaderboard. Rerun it after importing additional scores.
 The bundled server is for local development.
 
 ## Configure automatic chart comparisons
@@ -75,7 +120,7 @@ sorting with `python3 -m unittest discover -s tests`.
 
 A shareable profile links public game accounts and shows official ratings, ranks where available, and sync times. A player can open a supported 4K play and evaluate its chart in the other games at explicit target scoring settings. A source score such as 200 pp stays visible alongside the projections.
 
-Public profile links are unverified until the hub can prove ownership through a provider-supported flow. Projected account ratings follow once target aggregation and score coverage have been validated.
+Public profile links are unverified until the hub can prove ownership through a provider-supported flow. Projected account ratings use the available imported scores and leaderboard coverage.
 
 ## Architecture and storage
 

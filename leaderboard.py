@@ -1,0 +1,49 @@
+"""Look up rating thresholds using a bounded number of public leaderboard pages."""
+
+import json
+from urllib.parse import urlencode
+
+from account_projections import rank_bounds
+
+
+def rank_sample(game, keys, rating, request, token, official):
+    if game == "etterna" and keys != 4:
+        return None
+
+    def fetch(page):
+        if game == "osu":
+            query = urlencode({"variant": f"{keys}k", "cursor[page]": page})
+            payload = json.loads(request(f"/api/v2/rankings/mania/performance?{query}", token=token))
+            return [(row["global_rank"], row["pp"]) for row in payload["ranking"]
+                    if row.get("global_rank") and row.get("pp") is not None]
+        if game == "quaver":
+            mode = 1 if keys == 4 else 2
+            origin = "https://api.quavergame.com"
+            payload = json.loads(request(f"/v2/leaderboard/global?mode={mode}&page={page - 1}", origin=origin))
+            values = [row[f"stats_keys{keys}"] for row in payload["users"] if row.get(f"stats_keys{keys}")]
+            return [(value["ranks"]["global"], value["overall_performance_rating"])
+                    for value in values if value.get("ranks", {}).get("global")]
+        payload = json.loads(request(f"/api/leaderboards/global?page={page}", origin="https://api.etternaonline.com"))
+        first = payload["meta"].get("from") or 1
+        return [(rank, float(row["overall"])) for rank, row in enumerate(payload["data"], first)]
+
+    native_value, native_rank = official.get(game, (None, None))
+    samples = [(native_rank, native_value)] if native_rank and native_value is not None else []
+    low = 1
+    limit = 200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
+    for _ in range(15):
+        if low > limit:
+            break
+        page = (low + limit) // 2
+        rows = fetch(page)
+        if not rows:
+            limit = page - 1
+            continue
+        samples.extend(rows)
+        if rating > rows[0][1]:
+            limit = page - 1
+        elif rating < rows[-1][1]:
+            low = page + 1
+        else:
+            break
+    return rank_bounds(rating, samples) if samples else None

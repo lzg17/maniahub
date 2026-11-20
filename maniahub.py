@@ -18,10 +18,13 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from account_projections import account_estimates
 from comparisons import (
-    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
+    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
+from etterna_local import import_local_profile
+from leaderboard import rank_sample
 
 
 ROOT = Path(__file__).resolve().parent
@@ -68,7 +71,7 @@ def request(path, *, token=None, form=None, origin=OSU):
     return content
 
 
-def fetch_osu(osu_id, limit):
+def osu_token():
     client_id, client_secret = credentials()
     auth = json.loads(request("/oauth/token", form={
         "client_id": client_id,
@@ -76,7 +79,11 @@ def fetch_osu(osu_id, limit):
         "grant_type": "client_credentials",
         "scope": "public",
     }))
-    token = auth["access_token"]
+    return auth["access_token"]
+
+
+def fetch_osu(osu_id, limit):
+    token = osu_token()
     profile = json.loads(request(f"/api/v2/users/{osu_id}/mania", token=token))
     scores = json.loads(request(
         f"/api/v2/users/{osu_id}/scores/best?mode=mania&limit={limit}", token=token
@@ -276,7 +283,7 @@ def project_quaver_scores(db, slug):
 
         for target in ("pp", "etterna"):
             try:
-                project_chart(db, chart, keys, rate, target, load_notes=load_notes)
+                project_chart(db, chart, keys, rate, target, load_notes=load_notes, source="quaver")
             except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Quaver map {map_id}: {target} unavailable ({type(error).__name__}).", file=sys.stderr)
             else:
@@ -287,6 +294,9 @@ def project_quaver_scores(db, slug):
 def import_etterna(args):
     with closing(connect(args.database)) as db:
         db.executescript((ROOT / "schema.sql").read_text())
+        if args.local_profile:
+            import_local_profile(db, args)
+            return
         link = db.execute("""
             SELECT handle FROM profile_links WHERE profile_slug = ? AND provider = 'etterna'
         """, (args.slug,)).fetchone()
@@ -328,31 +338,38 @@ def sort_plays(plays, metric):
 def load_plays(db, slug, keys):
     projections = {}
     for projection in db.execute("""
-        SELECT DISTINCT chart.beatmap_id, p.target, p.rate, p.rating
+        SELECT DISTINCT chart.beatmap_id, p.target, p.rate, p.rating, ps.skillsets
         FROM osu_scores s JOIN osu_charts chart ON s.beatmap_id = chart.beatmap_id
         JOIN projections p ON chart.sha256 = p.chart_sha256
+        LEFT JOIN projection_skillsets ps ON ps.chart_sha256 = chart.sha256 AND ps.rate = p.rate
+            AND ps.calculator_version = p.calculator_version AND ps.conversion_version = p.conversion_version
         WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
           AND ((p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?)
             OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
     """, (slug, keys, CONVERSION_VERSION, QUAVER_VERSION, ETTERNA_VERSION)):
         scenario = (projection["beatmap_id"], projection["rate"])
-        projections.setdefault(scenario, {})[projection["target"]] = projection["rating"]
+        projections.setdefault(scenario, {})[projection["target"]] = projection
 
     quaver_projections = {}
     for projection in db.execute("""
-        SELECT s.score_id, p.target, p.rating
+        SELECT s.score_id, p.target, p.rating, ps.skillsets
         FROM quaver_scores s JOIN quaver_score_charts src USING (profile_slug, score_id)
         JOIN quaver_charts chart ON chart.map_md5 = src.map_md5
         JOIN quaver_projections p ON chart.sha256 = p.chart_sha256 AND src.rate = p.rate
+        LEFT JOIN projection_skillsets ps ON ps.chart_sha256 = chart.sha256 AND ps.rate = p.rate
+            AND ps.calculator_version = p.calculator_version AND ps.conversion_version = p.conversion_version
         WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
           AND ((p.target = 'pp' AND p.goal = 0.98 AND p.calculator_version = ?)
             OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
     """, (slug, keys, QUAVER_CONVERSION_VERSION, OSU_VERSION, ETTERNA_VERSION)):
-        quaver_projections.setdefault(projection["score_id"], {})[projection["target"]] = projection["rating"]
+        quaver_projections.setdefault(projection["score_id"], {})[projection["target"]] = projection
 
     plays = []
     for score in db.execute("""
-        SELECT * FROM osu_scores WHERE profile_slug = ? AND key_count = ? ORDER BY position
+        SELECT s.*, layout.layout_sha256 FROM osu_scores s
+        LEFT JOIN osu_charts chart ON chart.beatmap_id = s.beatmap_id
+        LEFT JOIN chart_layouts layout ON layout.chart_sha256 = chart.sha256
+        WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.position
     """, (slug, keys)):
         raw_mods = json.loads(score["mods"])
         mods = ", ".join(mod["acronym"] for mod in raw_mods
@@ -363,35 +380,148 @@ def load_plays(db, slug, keys):
         plays.append({
             **dict(score), "game": "osu", "mods": mods, "projected": projected,
             "rate": rate,
-            "ratings": {"pp": score["pp"], **projected},
+            "ratings": {"pp": score["pp"], **{target: row["rating"] for target, row in projected.items()}},
+            "chart_identity": score["layout_sha256"] or ("osu", beatmap_id or score["score_id"]),
+            "skillsets": projected_skillsets(projected),
             "url": f"{OSU}/beatmaps/{beatmap_id}" if beatmap_id else None,
         })
     for score in db.execute("""
-        SELECT s.*, src.rate FROM quaver_scores s
+        SELECT s.*, src.rate, layout.layout_sha256 FROM quaver_scores s
         JOIN profile_links l ON l.profile_slug = s.profile_slug AND l.provider = 'quaver'
             AND l.handle = CAST(s.quaver_id AS TEXT)
         LEFT JOIN quaver_score_charts src ON src.profile_slug = s.profile_slug AND src.score_id = s.score_id
+        LEFT JOIN quaver_charts chart ON chart.map_md5 = src.map_md5
+        LEFT JOIN chart_layouts layout ON layout.chart_sha256 = chart.sha256
         WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.rating DESC, s.score_id
     """, (slug, keys)):
         projected = quaver_projections.get(score["score_id"], {})
         speed = f"{score['rate']:.2f}×" if score["rate"] not in (None, 1.0) else ""
         plays.append({
             **dict(score), "game": "quaver", "mods": speed, "projected": projected,
-            "ratings": {"quaver": score["rating"], **projected}, "url": None,
+            "ratings": {"quaver": score["rating"], **{target: row["rating"] for target, row in projected.items()}},
+            "chart_identity": score["layout_sha256"] or ("quaver", score["map_id"] or score["score_id"]),
+            "skillsets": projected_skillsets(projected), "url": None,
+        })
+    etterna_projections = {}
+    for projection in db.execute("""
+        SELECT s.score_key, p.target, p.rating FROM etterna_scores s
+        JOIN etterna_projections p ON p.chart_sha256 = s.chart_sha256 AND p.rate = s.rate
+        WHERE s.profile_slug = ? AND s.key_count = ? AND p.conversion_version = ?
+          AND ((p.target = 'pp' AND p.goal = 0.98 AND p.calculator_version = ?)
+            OR (p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?))
+    """, (slug, keys, ETTERNA_CONVERSION_VERSION, OSU_VERSION, QUAVER_VERSION)):
+        etterna_projections.setdefault(projection["score_key"], {})[projection["target"]] = projection["rating"]
+    for score in db.execute("""
+        SELECT s.*, layout.layout_sha256 FROM etterna_scores s
+        LEFT JOIN chart_layouts layout ON layout.chart_sha256 = s.chart_sha256
+        WHERE s.profile_slug = ? AND s.key_count = ? ORDER BY s.ssr DESC, s.score_key
+    """, (slug, keys)):
+        projected = etterna_projections.get(score["score_key"], {})
+        plays.append({
+            **dict(score), "game": "etterna", "mods": f"{score['rate']:.2f}×", "projected": projected,
+            "ratings": {"etterna": score["ssr"], **projected}, "url": None,
+            "chart_identity": score["layout_sha256"] or ("etterna", score["chart_key"]),
+            "skillsets": json.loads(score["skillsets"]) if score["skillsets"] else None,
         })
     return plays
 
 
-def render_profile(profile, links, plays, selected, metric, linked_stats, keys, osu_stats):
+def projected_skillsets(projections):
+    etterna = projections.get("etterna")
+    return json.loads(etterna["skillsets"]) if etterna and etterna["skillsets"] else None
+
+
+def profile_stats(db, slug, keys):
+    osu = db.execute("""
+        SELECT pp, global_rank FROM osu_variant_stats WHERE profile_slug = ? AND key_count = ?
+    """, (slug, keys)).fetchone()
+    linked = {
+        row["provider"]: dict(row) for row in db.execute("""
+            SELECT s.* FROM linked_profile_stats s
+            JOIN profile_links l ON l.profile_slug = s.profile_slug
+                AND l.provider = s.provider AND l.handle = s.handle
+            WHERE s.profile_slug = ? AND ((s.provider = 'quaver' AND s.mode = ?)
+                OR (s.provider = 'etterna' AND ? = 4 AND s.mode = 'Overall'))
+        """, (slug, f"{keys}K", keys))
+    }
+    local = db.execute("""
+        SELECT rating, play_count FROM etterna_local_stats WHERE profile_slug = ? AND key_count = ?
+    """, (slug, keys)).fetchone()
+    if local:
+        online = linked.get("etterna")
+        linked["etterna"] = {**dict(local), "global_rank": None, "local": True}
+        if online:
+            linked["etterna"] = {**online, "play_count": local["play_count"]}
+    official = {game: (row["rating"], row["global_rank"]) for game, row in linked.items()
+                if not row.get("local")}
+    if osu:
+        official["osu"] = (osu["pp"], osu["global_rank"])
+    return osu, linked, official
+
+
+def refresh_projected_ranks(db, slug):
+    if not db.execute("SELECT 1 FROM profiles WHERE slug = ?", (slug,)).fetchone():
+        raise ValueError("This hub profile does not exist.")
+    token = None
+    for keys in (4, 7):
+        plays = load_plays(db, slug, keys)
+        _, _, official = profile_stats(db, slug, keys)
+        for game, (rating, _, _) in account_estimates(plays, official).items():
+            try:
+                if game == "osu" and token is None:
+                    token = osu_token()
+                ranks = rank_sample(game, keys, rating, request, token, official)
+            except (URLError, OSError, ValueError, KeyError, TypeError) as error:
+                print(f"{GAMES[game]} {keys}K leaderboard unavailable ({type(error).__name__}).",
+                      file=sys.stderr)
+                continue
+            if ranks:
+                with db:
+                    db.execute("INSERT OR REPLACE INTO projected_ranks VALUES (?, ?, ?, ?, ?, ?, ?)",
+                               (slug, keys, game, rating, *ranks,
+                                datetime.now(timezone.utc).isoformat(timespec="seconds")))
+                print(f"{GAMES[game]} {keys}K: {rating:,.2f}, rank {rank_text(ranks)}.")
+
+
+def rank_text(ranks):
+    if not ranks:
+        return "Unavailable"
+    first, last = ranks
+    if last is None:
+        return f"#{first:,} or lower"
+    if first == last:
+        return f"≈ #{first:,}"
+    return f"#{first:,}–{last:,}"
+
+
+def render_profile(profile, links, plays, selected, metric, linked_stats, keys, osu_stats,
+                   estimates=None, ranks=None):
     name = escape(profile["username"])
     pp = f"{osu_stats['pp']:,.2f} pp" if osu_stats and osu_stats["pp"] is not None else "—"
     rank = f"#{osu_stats['global_rank']:,}" if osu_stats and osu_stats["global_rank"] else "—"
     synced = datetime.fromisoformat(profile["synced_at"]).strftime("%b %d, %Y · %H:%M UTC")
+    estimates = estimates or {}
+    ranks = ranks or {}
+
+    def projected_summary(game):
+        if game not in estimates:
+            return ""
+        value, count, basis = estimates[game]
+        rank = rank_text(ranks.get(game))
+        unit = " pp" if game == "osu" else ""
+        return f"""<section class="projected-account">
+          <h3>Projected profile</h3>
+          <dl><div><dt>Performance</dt><dd>{value:,.2f}{unit}</dd></div>
+              <div><dt>Global rank estimate</dt><dd>{rank}</dd></div></dl>
+          <p>{escape(basis)} · {count:,} rated entries</p>
+        </section>"""
+
     cards = [f"""
         <article class="game osu"><h2>osu!mania</h2>
           <dl><div><dt>Performance</dt><dd>{pp}</dd></div>
               <div><dt>Global rank</dt><dd>{rank}</dd></div></dl>
           <a href="{OSU}/users/{profile['osu_id']}/mania">Open osu! profile</a>
+          {projected_summary("osu")}
         </article>"""]
     for provider, label, origin in (
         ("quaver", "Quaver", "https://quavergame.com/user/"),
@@ -400,27 +530,25 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
         handle = links.get(provider)
         detail = (f'<a href="{origin}{quote(handle, safe="")}">Open {label} profile</a>'
                   if handle else "<span>Profile link pending</span>")
-        stats = []
-        for snapshot in linked_stats.get(provider, ()):
+        snapshot = linked_stats.get(provider)
+        if snapshot:
             rating = snapshot["rating"]
             rank = snapshot["global_rank"]
             count = snapshot["play_count"]
-            fields = (("Rating", f"{rating:,.2f}" if rating is not None else None),
+            rating_label = "Local rating" if snapshot.get("local") else "Rating"
+            count_label = "Imported plays" if provider == "etterna" else "Plays"
+            fields = ((rating_label, f"{rating:,.2f}" if rating is not None else None),
                       ("Global rank", f"#{rank:,}" if rank is not None and rank > 0 else None),
-                      ("Plays", f"{count:,}" if count is not None else None))
+                      (count_label, f"{count:,}" if count is not None else None))
             values = "".join(f"<div><dt>{label}</dt><dd>{value}</dd></div>"
                              for label, value in fields if value is not None)
-            if values:
-                stats.append(f'<div class="game-mode"><h3>{escape(snapshot["mode"])}</h3>'
-                             f'<dl>{values}</dl></div>')
-        if stats:
-            status = "".join(stats)
+            status = f"<dl>{values}</dl>"
         elif handle and provider == "etterna":
             status = "<p>Account stats unavailable from EtternaOnline.</p>"
         else:
             status = "<p>Account stats pending.</p>"
         cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
-                     f'{status}{detail}</article>')
+                     f'{status}{detail}{projected_summary(provider)}</article>')
 
     rows = []
     for play in sort_plays((play for play in plays if play["game"] in selected), metric):
@@ -552,21 +680,17 @@ def serve(args):
                             metric = "pp"
                         keys = 7 if query.get("keys", ["4"])[0] == "7" else 4
                         plays = load_plays(db, slug, keys)
-                        osu_stats = db.execute("""
-                            SELECT pp, global_rank FROM osu_variant_stats
-                            WHERE profile_slug = ? AND key_count = ?
-                        """, (slug, keys)).fetchone()
-                        linked_stats = {}
-                        for snapshot in db.execute("""
-                            SELECT s.* FROM linked_profile_stats s
-                            JOIN profile_links l ON l.profile_slug = s.profile_slug
-                                AND l.provider = s.provider AND l.handle = s.handle
-                            WHERE s.profile_slug = ? AND (s.provider != 'quaver' OR s.mode = ?)
-                            ORDER BY s.mode
-                        """, (slug, f"{keys}K")):
-                            linked_stats.setdefault(snapshot["provider"], []).append(snapshot)
+                        osu_stats, linked_stats, official = profile_stats(db, slug, keys)
+                        estimates = account_estimates(plays, official)
+                        ranks = {
+                            row["game"]: (row["first_rank"], row["last_rank"])
+                            for row in db.execute("""
+                                SELECT * FROM projected_ranks WHERE profile_slug = ? AND key_count = ?
+                            """, (slug, keys))
+                            if row["game"] in estimates and row["rating"] == estimates[row["game"]][0]
+                        }
                         body = render_profile(profile, links, plays, selected, metric,
-                                              linked_stats, keys, osu_stats)
+                                              linked_stats, keys, osu_stats, estimates, ranks)
                         self.send_content(200, body.encode())
                         return
             self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
@@ -592,6 +716,11 @@ def main():
     quaver.add_argument("--slug", required=True)
     etterna = commands.add_parser("import-etterna")
     etterna.add_argument("--slug", required=True)
+    etterna.add_argument("--local-profile", type=Path)
+    etterna.add_argument("--charts-dir", type=Path)
+    etterna.add_argument("--keys", type=int, choices=(4, 7))
+    rank = commands.add_parser("refresh-ranks")
+    rank.add_argument("--slug", required=True)
     project = commands.add_parser("compare")
     project.add_argument("--beatmap-id", type=int, required=True)
     project.add_argument("--quaver-dll", type=Path)
@@ -613,8 +742,18 @@ def main():
         elif args.command in ("import-quaver", "import-etterna"):
             if not SLUG.fullmatch(args.slug):
                 parser.error("Use a lowercase profile slug.")
+            if args.command == "import-etterna" and (
+                bool(args.local_profile) != bool(args.keys) or (args.charts_dir and not args.local_profile)
+            ):
+                parser.error("For a local Etterna profile, supply both --local-profile and --keys.")
             importer = import_quaver if args.command == "import-quaver" else import_etterna
             importer(args)
+        elif args.command == "refresh-ranks":
+            if not SLUG.fullmatch(args.slug):
+                parser.error("Use a lowercase profile slug.")
+            with closing(connect(args.database)) as db:
+                db.executescript((ROOT / "schema.sql").read_text())
+                refresh_projected_ranks(db, args.slug)
         elif args.command == "compare":
             with closing(connect(args.database)) as db:
                 db.executescript((ROOT / "schema.sql").read_text())

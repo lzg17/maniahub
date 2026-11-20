@@ -98,6 +98,65 @@ CREATE TABLE IF NOT EXISTS quaver_projections (
     PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
 );
 
+CREATE TABLE IF NOT EXISTS etterna_local_stats (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    rating REAL,
+    play_count INTEGER NOT NULL,
+    PRIMARY KEY (profile_slug, key_count)
+);
+
+CREATE TABLE IF NOT EXISTS etterna_scores (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    score_key TEXT NOT NULL,
+    chart_key TEXT NOT NULL,
+    title TEXT,
+    difficulty TEXT,
+    accuracy REAL,
+    rate REAL NOT NULL CHECK (rate > 0),
+    ssr REAL NOT NULL,
+    skillsets TEXT,
+    chart_sha256 TEXT,
+    PRIMARY KEY (profile_slug, key_count, score_key)
+);
+
+CREATE TABLE IF NOT EXISTS etterna_projections (
+    chart_sha256 TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('pp', 'quaver')),
+    rate REAL NOT NULL CHECK (rate > 0),
+    goal REAL NOT NULL CHECK (goal BETWEEN 0 AND 1),
+    calculator_version TEXT NOT NULL,
+    conversion_version TEXT NOT NULL,
+    rating REAL NOT NULL CHECK (rating >= 0),
+    PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
+);
+
+CREATE TABLE IF NOT EXISTS chart_layouts (
+    chart_sha256 TEXT PRIMARY KEY,
+    layout_sha256 TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projection_skillsets (
+    chart_sha256 TEXT NOT NULL,
+    rate REAL NOT NULL,
+    calculator_version TEXT NOT NULL,
+    conversion_version TEXT NOT NULL,
+    skillsets TEXT NOT NULL,
+    PRIMARY KEY (chart_sha256, rate, calculator_version, conversion_version)
+);
+
+CREATE TABLE IF NOT EXISTS projected_ranks (
+    profile_slug TEXT NOT NULL REFERENCES profiles(slug) ON DELETE CASCADE,
+    key_count INTEGER NOT NULL CHECK (key_count IN (4, 7)),
+    game TEXT NOT NULL CHECK (game IN ('osu', 'quaver', 'etterna')),
+    rating REAL NOT NULL,
+    first_rank INTEGER NOT NULL,
+    last_rank INTEGER,
+    sampled_at TEXT NOT NULL,
+    PRIMARY KEY (profile_slug, key_count, game)
+);
+
 CREATE TABLE IF NOT EXISTS projections (
     chart_sha256 TEXT NOT NULL,
     target TEXT NOT NULL CHECK (target IN ('quaver', 'etterna')),
