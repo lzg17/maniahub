@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 from threading import Lock
+from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -28,6 +29,7 @@ from comparisons import (
     ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_CONVERSION_VERSION, ETTERNA_VERSION, OSU_VERSION, QUAVER_CONVERSION_VERSION,
     QUAVER_VERSION, calculate, mania_notes, project_chart, quaver_score_rate, run_quaver, score_rate,
 )
+from etterna_charts import index_songs
 from etterna_local import (
     MAX_PROFILE_SIZE, import_local_profile, read_profile, read_profile_stream,
     recalculate_local_charts, resolve_local_charts,
@@ -94,11 +96,29 @@ def osu_token():
 def fetch_osu(osu_id, limit):
     token = osu_token()
     profile = json.loads(request(f"/api/v2/users/{osu_id}/mania", token=token))
-    scores = json.loads(request(
-        f"/api/v2/users/{osu_id}/scores/best?mode=mania&limit={limit}", token=token
-    ))
-    if profile.get("id") != osu_id or not profile.get("username") or not isinstance(scores, list):
-        raise ValueError("Unexpected osu! profile or score response.")
+    if profile.get("id") != osu_id or not profile.get("username"):
+        raise ValueError("Unexpected osu! profile response.")
+    scores = []
+    seen = set()
+    offset = 0
+    while limit is None or offset < limit:
+        size = min(100, limit - offset) if limit is not None else 100
+        page = json.loads(request(
+            f"/api/v2/users/{osu_id}/scores/best?mode=mania&limit={size}&offset={offset}",
+            token=token,
+        ))
+        if not isinstance(page, list):
+            raise ValueError("Unexpected osu! score response.")
+        before = len(seen)
+        for score in page:
+            if score["id"] not in seen:
+                seen.add(score["id"])
+                scores.append(score)
+        if page and len(seen) == before:
+            raise ValueError("osu! returned repeated top-score pages.")
+        if len(page) < size:
+            break
+        offset += len(page)
     return profile, scores
 
 
@@ -111,6 +131,19 @@ def fetch_chart(beatmap_id, keys):
     return content
 
 
+def osu_play_key_count(score, beatmap):
+    if beatmap.get("mode") != "mania":
+        return None
+    if score.get("variant_id") in (4, 7):
+        return score["variant_id"]
+    if beatmap.get("convert"):
+        for mod in score.get("mods") or ():
+            acronym = mod.get("acronym", "")
+            if re.fullmatch(r"[1-9]K", acronym):
+                return int(acronym[0])
+    return beatmap.get("cs")
+
+
 def import_profile(args):
     profile, scores = fetch_osu(args.osu_id, args.limit)
     stats = profile.get("statistics") or {}
@@ -118,7 +151,7 @@ def import_profile(args):
     for position, score in enumerate(scores, 1):
         beatmap = score.get("beatmap") or {}
         beatmapset = score.get("beatmapset") or {}
-        key_count = beatmap.get("cs") if beatmap.get("mode") == "mania" else None
+        key_count = osu_play_key_count(score, beatmap)
         beatmap_id = beatmap.get("id") or score.get("beatmap_id")
         rows.append((
             args.slug, score["id"], position, beatmap_id, beatmapset.get("title"),
@@ -176,10 +209,13 @@ def project_osu_scores(db, slug, keys=None):
             scenarios.setdefault((score["beatmap_id"], score["key_count"]), set()).add(rate)
 
     completed = 0
+    next_download = monotonic() + 1.1
     for (beatmap_id, keys), rates in scenarios.items():
         chart = db.execute("SELECT * FROM osu_charts WHERE beatmap_id = ?", (beatmap_id,)).fetchone()
         if chart is None:
             try:
+                sleep(max(0, next_download - monotonic()))
+                next_download = monotonic() + 1.1
                 content = fetch_chart(beatmap_id, keys)
             except (URLError, TimeoutError, ValueError):
                 print(f"Beatmap {beatmap_id}: native {keys}K chart unavailable.", file=sys.stderr)
@@ -226,10 +262,7 @@ def import_quaver(args):
         rows = {}
         scenarios = {}
         for mode, keys in ((1, 4), (2, 7)):
-            scores = json.loads(request(f"/v2/user/{quaver_id}/scores/{mode}/best", origin=QUAVER))["scores"]
-            if not isinstance(scores, list):
-                raise ValueError("Unexpected Quaver score response.")
-            for score in scores:
+            for score in quaver_best_scores(quaver_id, mode):
                 if score["user_id"] != quaver_id or score["mode"] != mode or score["failed"]:
                     continue
                 chart = score.get("map") or {}
@@ -259,6 +292,25 @@ def import_quaver(args):
             db.executemany("INSERT INTO quaver_score_charts VALUES (?, ?, ?, ?)", scenarios.values())
         print(f"Imported Quaver account stats and {len(rows)} best plays at /u/{args.slug}.", flush=True)
         project_quaver_scores(db, args.slug)
+
+
+def quaver_best_scores(quaver_id, mode):
+    page = 0
+    seen = set()
+    while True:
+        scores = json.loads(request(
+            f"/v2/user/{quaver_id}/scores/{mode}/best?limit=50&page={page}", origin=QUAVER
+        ))["scores"]
+        if not isinstance(scores, list):
+            raise ValueError("Unexpected Quaver score response.")
+        new = [score for score in scores if score["id"] not in seen]
+        if scores and not new:
+            raise ValueError("Quaver returned repeated top-score pages.")
+        seen.update(score["id"] for score in new)
+        yield from new
+        if len(scores) < 50:
+            return
+        page += 1
 
 
 def project_quaver_scores(db, slug, keys=None):
@@ -516,7 +568,8 @@ def recalculate_profile(db, slug, keys, library):
 
 
 def projection_coverage(plays):
-    complete = sum(len(play["projected"]) == 2 for play in plays)
+    complete = sum(all(play["ratings"].get(metric) is not None for metric in METRICS)
+                   for play in plays)
     missing_etterna_charts = sum(
         play["game"] == "etterna" and not play["chart_sha256"] for play in plays
     )
@@ -651,9 +704,14 @@ def render_profile(profile, links, plays, selected, metric, linked_stats, keys, 
           <button type="button">Recalculate profile</button>
           <p role="status" hidden></p>
         </div>"""
-    missing = projection_coverage(plays)["missing_etterna_charts"]
-    coverage = (f'<p class="coverage">Chart data unavailable for {missing:,} Etterna '
-                f'{"play" if missing == 1 else "plays"}.</p>' if missing else "")
+    counts = projection_coverage(plays)
+    missing = counts["missing_etterna_charts"]
+    coverage = ""
+    if counts["complete"] < counts["plays"]:
+        note = (f' Chart data unavailable for {missing:,} Etterna '
+                f'{"play" if missing == 1 else "plays"}.' if missing else "")
+        coverage = (f'<p class="coverage">{counts["complete"]:,} of {counts["plays"]:,} '
+                    f'imported plays have all three ratings.{note}</p>')
     heading = f"""
       <div class="profile-heading"><h1>{name}</h1>
         <form data-auto-submit method="get">
@@ -879,7 +937,7 @@ def main():
     sync.add_argument("--slug", required=True)
     sync.add_argument("--quaver-id", type=int)
     sync.add_argument("--etterna")
-    sync.add_argument("--limit", type=int, default=25)
+    sync.add_argument("--limit", type=int)
     quaver = commands.add_parser("import-quaver")
     quaver.add_argument("--slug", required=True)
     etterna = commands.add_parser("import-etterna")
@@ -887,6 +945,9 @@ def main():
     etterna.add_argument("--local-profile", type=Path)
     etterna.add_argument("--charts-dir", type=Path)
     etterna.add_argument("--keys", type=int, choices=(4, 7))
+    chart_index = commands.add_parser("index-etterna-charts")
+    chart_index.add_argument("--songs", type=Path, required=True)
+    chart_index.add_argument("--slug")
     rank = commands.add_parser("refresh-ranks")
     rank.add_argument("--slug", required=True)
     project = commands.add_parser("compare")
@@ -904,8 +965,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "import-osu":
-            if not SLUG.fullmatch(args.slug) or not 1 <= args.limit <= 100:
-                parser.error("Use a lowercase URL slug and a score limit between 1 and 100.")
+            if not SLUG.fullmatch(args.slug) or (args.limit is not None and args.limit < 1):
+                parser.error("Use a lowercase URL slug and a positive score limit if supplied.")
             if args.osu_id < 1 or (args.quaver_id is not None and args.quaver_id < 1):
                 parser.error("Provider account IDs must be positive.")
             import_profile(args)
@@ -918,6 +979,20 @@ def main():
                 parser.error("For a local Etterna profile, supply both --local-profile and --keys.")
             importer = import_quaver if args.command == "import-quaver" else import_etterna
             importer(args)
+        elif args.command == "index-etterna-charts":
+            if args.slug is not None and not SLUG.fullmatch(args.slug):
+                parser.error("Use a lowercase profile slug.")
+            with closing(connect(args.database)) as db:
+                db.executescript((ROOT / "schema.sql").read_text())
+                found = index_songs(db, args.songs, slug=args.slug)
+                print(f"Indexed {found} Etterna chart keys.")
+                if args.slug:
+                    for keys in (4, 7):
+                        resolve_local_charts(db, args.slug, keys, ETTERNA_LIBRARY)
+                        complete, expected = recalculate_local_charts(db, args.slug, keys)
+                        if expected:
+                            print(f"Etterna {keys}K projections available: {complete}/{expected}.")
+                    refresh_projected_ranks(db, args.slug, reuse_current=True)
         elif args.command == "refresh-ranks":
             if not SLUG.fullmatch(args.slug):
                 parser.error("Use a lowercase profile slug.")

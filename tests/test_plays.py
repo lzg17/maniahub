@@ -1,6 +1,8 @@
+import json
 import unittest
+from unittest.mock import patch
 
-from maniahub import render_profile, sort_plays
+from maniahub import fetch_osu, osu_play_key_count, quaver_best_scores, render_profile, sort_plays
 
 
 class PlaySortingTests(unittest.TestCase):
@@ -41,3 +43,30 @@ class PlaySortingTests(unittest.TestCase):
         self.assertNotIn('type="file"', page)
         public = render_profile(profile, {}, [], {"etterna"}, "pp", stats, 4, None)
         self.assertNotIn("Recalculate profile", public)
+
+
+class ScoreImportTests(unittest.TestCase):
+    def test_converted_osu_play_uses_the_played_key_mod(self):
+        score = {"mods": [{"acronym": "4K"}, {"acronym": "CL"}]}
+        self.assertEqual(osu_play_key_count(score, {"mode": "mania", "convert": True, "cs": 7}), 4)
+
+    @patch("maniahub.request")
+    @patch("maniahub.osu_token", return_value="test")
+    def test_osu_import_consumes_all_best_score_pages(self, _token, request):
+        request.side_effect = [
+            json.dumps({"id": 7, "username": "Test"}),
+            json.dumps([{"id": score} for score in range(100)]),
+            '[{"id":100},{"id":101}]',
+        ]
+        _, rows = fetch_osu(7, None)
+        self.assertEqual(len(rows), 102)
+        self.assertIn("offset=100", request.call_args.args[0])
+
+    @patch("maniahub.request")
+    def test_quaver_import_consumes_each_fifty_score_page(self, request):
+        request.side_effect = [
+            json.dumps({"scores": [{"id": score} for score in range(50)]}),
+            '{"scores":[{"id":50}]}',
+        ]
+        self.assertEqual(len(list(quaver_best_scores(7, 1))), 51)
+        self.assertIn("page=1", request.call_args.args[0])

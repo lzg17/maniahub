@@ -137,6 +137,14 @@ def checked_chart(content, keys):
 
 def resolve_local_charts(db, slug, keys, library):
     """Associate missing Etterna chart keys with the site's managed chart library."""
+    with db:
+        db.execute("""
+            UPDATE etterna_scores AS s SET chart_sha256 = c.chart_sha256
+            FROM etterna_chart_catalog c
+            WHERE s.profile_slug = ? AND s.key_count = ? AND s.key_count = c.key_count
+                AND lower(s.chart_key) = c.chart_key AND c.chart_sha256 IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM etterna_chart_files f WHERE f.sha256 = s.chart_sha256)
+        """, (slug, keys))
     pending = db.execute("""
         SELECT DISTINCT s.chart_key FROM etterna_scores s
         LEFT JOIN etterna_chart_files c ON s.chart_sha256 = c.sha256

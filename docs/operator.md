@@ -14,6 +14,10 @@ python3 maniahub.py import-quaver --slug zxuu
 python3 maniahub.py serve
 ```
 
+The osu! and Quaver importers read the complete best-score lists exposed by
+their APIs. The osu! importer also accepts an optional `--limit` for testing.
+Each profile view displays its selected key mode.
+
 Open [the local profile](http://127.0.0.1:8000/u/zxuu). The importer stores
 official stats and best scores and caches charts for eligible 4K and 7K plays.
 The local web server reads SQLite without contacting game services.
@@ -55,11 +59,20 @@ outside the repository or in the ignored `data/` directory. Imported rows
 are visible on the hub profile, so keep the instance private if the scores
 should stay private.
 
-The XML contains scores and chart keys. Manage Etterna chart conversions on
-the host in the ignored `data/etterna-charts/` directory or set
-`serve --etterna-charts-dir /path/to/library`. Store native mania conversions
-under their Etterna keys, such as `X<40-hex-characters>.osu`. The operator
-verifies the chart pairing before adding it to the library.
+The XML contains scores and chart keys. Index the existing Etterna
+`Songs` library or an extracted pack directory on the host.
+
+```sh
+python3 maniahub.py index-etterna-charts --songs /path/to/Etterna/Songs --slug zxuu
+```
+
+The indexer reads native `.sm` and `.ssc` files, calculates Etterna chart
+keys, and stores matching 4K and 7K layouts in SQLite. Omit `--slug` to
+build a shared catalog for future imports. It reads simfiles without loading
+audio. Unsupported timing or note types and ambiguous key matches stay
+unpaired. For verified conversions supplied by the operator, the fallback
+directory is `data/etterna-charts/`, configurable with
+`serve --etterna-charts-dir /path/to/library`.
 
 Uploading a save checks this library immediately. **Recalculate profile**
 checks the library again, fills missing osu!mania and Quaver projections for

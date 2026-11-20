@@ -52,6 +52,17 @@ For each provider, test one public player and one representative 4K play. Record
 - The current 4K projection uses 25 osu!mania plays and 50 Quaver plays. The osu!mania variant endpoint caps the returned leaderboard pages, so the display uses an observed rank band. Quaver and Etterna have nearby public results for the projected ratings.
 - Bathbot's [rank approximation manager](https://github.com/MaxOhn/Bathbot/blob/main/bathbot/src/manager/rank_pp_approx.rs) uses its cached player database beyond the official global pages. ManiaHub can refine its 4K and 7K estimates with official global ranks returned by country-filtered variant pages. At 6,089.21 PP, the live 4K sample narrowed the observed band to #25,645–25,656.
 
+## Complete top scores and native simfiles
+
+- The osu! best-scores API exposed 87 plays for account `2528257`. Quaver
+  exposed 169 best plays for account `5137` across its official 50-score pages.
+  Those counts describe best-score lists. Key modes outside 4K and 7K are
+  stored by the osu! importer and are outside the current profile views.
+- The native simfile indexer reproduced the published 4K key
+  `X4e4a37fee6ff215da82234959c19990ee18520b1` from its official EtternaOnline pack.
+  It uses Etterna's [chart key calculation](https://github.com/etternagame/etterna/blob/2d706147cc4bcf95a8ceb24dc4f4129be207f803/src/Etterna/Models/StepsAndStyles/Steps.cpp#L526)
+  to match files and excludes conflicting layouts.
+
 ## Primary references
 
 - [osu! API v2](https://osu.ppy.sh/docs/index.html)
