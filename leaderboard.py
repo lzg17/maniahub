@@ -10,7 +10,10 @@ def rank_sample(game, keys, rating, request, token, official):
     if game == "etterna" and keys != 4:
         return None
 
+    etterna_pages = None
+
     def fetch(page, country=None):
+        nonlocal etterna_pages
         if game == "osu":
             params = {"variant": f"{keys}k", "cursor[page]": page}
             if country:
@@ -27,10 +30,13 @@ def rank_sample(game, keys, rating, request, token, official):
             return [(value["ranks"]["global"], value["overall_performance_rating"])
                     for value in values if value.get("ranks", {}).get("global")]
         payload = json.loads(request(f"/api/leaderboards/global?page={page}", origin="https://api.etternaonline.com"))
+        etterna_pages = payload["meta"].get("last_page")
         first = payload["meta"].get("from") or 1
         return [(rank, float(row["overall"])) for rank, row in enumerate(payload["data"], first)]
 
     native_value, native_rank = official.get(game, (None, None))
+    if native_rank and native_value is not None and round(native_value, 2) == rating:
+        return native_rank, native_rank
     samples = [(native_rank, native_value)] if native_rank and native_value is not None else []
     def search(limit, country=None, budget=15):
         low = 1
@@ -50,7 +56,11 @@ def rank_sample(game, keys, rating, request, token, official):
             else:
                 break
 
-    limit = 200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
+    if game == "etterna":
+        samples.extend(fetch(1))
+    limit = etterna_pages or (
+        200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
+    )
     search(limit)
     if game == "osu":
         for country in ("US", "KR"):
