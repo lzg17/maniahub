@@ -37,3 +37,14 @@ CREATE TABLE IF NOT EXISTS osu_charts (
     sha256 TEXT NOT NULL,
     content BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS projections (
+    chart_sha256 TEXT NOT NULL,
+    target TEXT NOT NULL CHECK (target IN ('quaver', 'etterna')),
+    rate REAL NOT NULL CHECK (rate > 0),
+    goal REAL NOT NULL CHECK (goal BETWEEN 0 AND 1),
+    calculator_version TEXT NOT NULL,
+    conversion_version TEXT NOT NULL,
+    rating REAL NOT NULL CHECK (rating >= 0),
+    PRIMARY KEY (chart_sha256, target, rate, goal, calculator_version, conversion_version)
+);

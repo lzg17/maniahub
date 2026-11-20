@@ -11,10 +11,15 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import sys
 from urllib.error import URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
+
+from comparisons import (
+    ASSUMPTIONS, CONVERSION_VERSION, ETTERNA_VERSION, QUAVER_VERSION, calculate,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -150,7 +155,7 @@ def import_profile(args):
         print(f"Verified and cached native 4K beatmap {chart_id}.")
 
 
-def render_profile(profile, links, scores):
+def render_profile(profile, links, scores, projections):
     name = escape(profile["username"])
     pp = f"{profile['pp']:,.2f}" if profile["pp"] is not None else "Unavailable"
     rank = f"#{profile['global_rank']:,}" if profile["global_rank"] is not None else "Unavailable"
@@ -185,6 +190,23 @@ def render_profile(profile, links, scores):
                          if isinstance(mod, dict) and isinstance(mod.get("acronym"), str))
         rows.append(f"<tr><td>{title}<span>{difficulty}</span></td><td>{keys}</td>"
                     f"<td>{escape(mods) or '—'}</td><td>{accuracy}</td><td>{score_pp}</td></tr>")
+        targets = projections.get(score["beatmap_id"], {})
+        if targets and mods in ("", "CL"):
+            details = []
+            for target, label in (("quaver", "Quaver rating"), ("etterna", "Etterna SSR")):
+                projection = targets.get(target)
+                if projection is None:
+                    details.append(f"<div><dt>{label}</dt><dd>Pending</dd></div>")
+                    continue
+                assumption = escape(ASSUMPTIONS[target])
+                details.append(f"<div><dt>{label}</dt><dd>{projection['rating']:.2f}</dd>"
+                               f"<span>At {assumption} · 1.00×</span></div>")
+            rows.append('<tr class="comparison"><td colspan="5"><details>'
+                        '<summary>Compare this chart</summary>'
+                        f'<dl>{"".join(details)}</dl>'
+                        '<p>These projections use the same chart at the target settings shown. '
+                        'Etterna evaluates note starts and chords with this calculator.</p>'
+                        '</details></td></tr>')
     rows_html = "".join(rows) or '<tr><td colspan="5">No best scores available.</td></tr>'
     heading = f'<h1>{name}</h1><p>osu!mania synced {escape(synced)}</p>'
     return page(name, heading + f"""
@@ -252,7 +274,18 @@ def serve(args):
                         scores = db.execute(
                             "SELECT * FROM osu_scores WHERE profile_slug = ? ORDER BY position", (slug,)
                         ).fetchall()
-                        self.send_content(200, render_profile(profile, links, scores).encode())
+                        projections = {}
+                        for projection in db.execute("""
+                            SELECT DISTINCT chart.beatmap_id, p.target, p.rating
+                            FROM osu_scores s JOIN osu_charts chart ON s.beatmap_id = chart.beatmap_id
+                            JOIN projections p ON chart.sha256 = p.chart_sha256
+                            WHERE s.profile_slug = ? AND p.rate = 1.0 AND p.conversion_version = ?
+                              AND ((p.target = 'quaver' AND p.goal = 0.98 AND p.calculator_version = ?)
+                                OR (p.target = 'etterna' AND p.goal = 0.93 AND p.calculator_version = ?))
+                        """, (slug, CONVERSION_VERSION, QUAVER_VERSION, ETTERNA_VERSION)):
+                            targets = projections.setdefault(projection["beatmap_id"], {})
+                            targets[projection["target"]] = projection
+                        self.send_content(200, render_profile(profile, links, scores, projections).encode())
                         return
             self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
 
@@ -273,6 +306,11 @@ def main():
     sync.add_argument("--quaver-id", type=int)
     sync.add_argument("--etterna")
     sync.add_argument("--limit", type=int, default=25)
+    project = commands.add_parser("compare")
+    project.add_argument("--beatmap-id", type=int, required=True)
+    project.add_argument("--quaver-dll", type=Path)
+    project.add_argument("--dotnet", default="dotnet")
+    project.add_argument("--etterna", action="store_true")
     web = commands.add_parser("serve")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8000)
@@ -284,8 +322,16 @@ def main():
             if args.osu_id < 1 or (args.quaver_id is not None and args.quaver_id < 1):
                 parser.error("Provider account IDs must be positive.")
             import_profile(args)
+        elif args.command == "compare":
+            with closing(connect(args.database)) as db:
+                db.executescript((ROOT / "schema.sql").read_text())
+                calculate(db, args)
         else:
             serve(args)
+    except ImportError:
+        parser.exit(1, "MinaCalc Python bindings or their native library are unavailable.\n")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        parser.exit(1, "Quaver calculator failed. Run the worker directly for build diagnostics.\n")
     except URLError as error:
         parser.exit(1, f"osu! request failed ({getattr(error, 'code', 'network error')}).\n")
     except (KeyError, TypeError, json.JSONDecodeError):

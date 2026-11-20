@@ -54,3 +54,6 @@ th { font-size: .875rem; color: var(--muted); }
 td span { display: block; margin-top: .25rem; font-size: .875rem; }
 th:nth-last-child(-n+2), td:nth-last-child(-n+2) { text-align: right; }
 .profile-list { padding: 1.2rem 2.5rem; }
+.comparison td { text-align: left; background: #151a25; }
+.comparison summary { cursor: pointer; color: #b2d6ff; }
+.comparison p { font-size: .875rem; }

@@ -19,6 +19,40 @@ The local web server reads SQLite without contacting game services.
 Quaver and Etterna cards show their linked profiles while stats are pending.
 The bundled server is for local development.
 
+## Calculate the first chart comparison
+
+The comparison uses fixed scenarios at 1.00×. Quaver receives the chart via
+its osu! converter and rates a passed play at 98.00% Quaver accuracy.
+MinaCalc v527 receives tap and hold starts as chord masks and evaluates an
+SSR score goal of 93.00%. Only native 4K charts without gameplay mods show
+these projections. osu! Classic plays also qualify.
+
+Use .NET 8 with [Quaver.API](https://github.com/Quaver/Quaver.API) checked out
+at `14f39cc9331d025470aa153a96fa33c130fe8e15`. Build the adapter.
+
+```sh
+dotnet build calculators/quaver -p:QuaverSource=/absolute/path/to/Quaver.API -o data/calculators/quaver
+```
+
+Use [minacalc-rs](https://github.com/Glubus/minacalc-rs) checked out at
+`99a9d6a2995e57f9e134b2175aecc337fbb80efd`. Build its native Python backend
+with Rust, C++20 and libclang. From that upstream checkout, run
+`cargo build --locked --release -p minacalc-bindings`.
+
+From ManiaHub, run the comparison. Set the MinaCalc paths to the upstream
+checkout. Both calculator flags can also be run separately.
+
+```sh
+PYTHONPATH=/absolute/path/to/minacalc-rs/bindings/python/src \
+MINACALC_LIBRARY_PATH=/absolute/path/to/minacalc-rs/target/release/libminacalc_bindings.so \
+python3 maniahub.py compare --beatmap-id 5203925 \
+  --quaver-dll data/calculators/quaver/QuaverCalculator.dll --etterna
+```
+
+Reload the local profile and expand **Compare this chart** below the play.
+The page reads saved projections from SQLite. Test chart conversion with
+`python3 -m unittest discover -s tests`.
+
 ## First release
 
 A shareable profile links public game accounts and shows official ratings, ranks where available, and sync times. A player can open a supported 4K play and evaluate its chart in the other games at explicit target scoring settings. A source score such as 200 pp stays visible alongside the projections.

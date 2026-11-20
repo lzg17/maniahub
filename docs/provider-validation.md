@@ -16,6 +16,13 @@ For each provider, test one public player and one representative 4K play. Record
 - Quaver account `5137`: The public v1 full-profile route returned HTTP 200 with an application User-Agent. Its response included a stable user ID and separate 4K and 7K stats and rank fields. The tested v2 user URL and candidate v1 best-score URLs returned HTTP 404. Confirm the documented score and chart routes before implementing score import.
 - EtternaOnline account `zxuu`: The public profile page returned HTTP 404 while signed out. The cause and supported API access remain unverified. Preserve the profile link and last successful sync when a provider refresh fails.
 
+## First comparison
+
+- Quaver v2 `/user/5137` and `/user/5137/scores/1/best` returned HTTP 200. The best scores include native accuracy, rating, modifiers, judgements and map metadata. Published score `99476201` matches the upstream rating formula using its published chart difficulty and accuracy. The v2 single-chart download route requires authentication or a supported client credential, so native chart-to-difficulty parity remains open.
+- Cached osu! beatmap `5203925` has 1,759 hits, including 478 holds. The Quaver conversion matched every lane, timestamp and hold end. MinaCalc received 1,129 grouped note rows at their native timestamps. The first scenario produced 32.85 Quaver rating at 98% and 24.78 Etterna SSR at a 93% score goal, both at 1.00×.
+- The MinaCalc Rust and C ABI suites passed 16 upstream tests. Comparison with a published Etterna score remains open.
+- The pinned Quaver library build reports advisories for two transitive packages. Keep calculator execution local for this milestone and resolve the dependencies before exposing it on the public host.
+
 ## Primary references
 
 - [osu! API v2](https://osu.ppy.sh/docs/index.html)
