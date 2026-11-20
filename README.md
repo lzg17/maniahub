@@ -2,6 +2,23 @@
 
 A self-hosted profile hub for osu!mania, Quaver, and Etterna.
 
+## Run the first milestone locally
+
+Use Python 3.10 or later. No third-party Python packages are required.
+Set `OSU_CLIENT_ID` and `OSU_CLIENT_SECRET` in the environment or the ignored
+`.env` file in this checkout. Import or refresh the profile from the terminal.
+
+```sh
+python3 maniahub.py import-osu --osu-id 2528257 --slug zxuu --quaver-id 5137 --etterna zxuu
+python3 maniahub.py serve
+```
+
+Open [the local profile](http://127.0.0.1:8000/u/zxuu). The importer stores
+official stats and best scores and attempts to cache a native 4K chart.
+The local web server reads SQLite without contacting game services.
+Quaver and Etterna cards show their linked profiles while stats are pending.
+The bundled server is for local development.
+
 ## First release
 
 A shareable profile links public game accounts and shows official ratings, ranks where available, and sync times. A player can open a supported 4K play and evaluate its chart in the other games at explicit target scoring settings. A source score such as 200 pp stays visible alongside the projections.

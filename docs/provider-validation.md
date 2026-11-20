@@ -12,7 +12,7 @@ For each provider, test one public player and one representative 4K play. Record
 
 ## Live checks on November 20, 2026
 
-- osu!mania account `2528257`: OAuth client credentials with the public scope, the mania profile endpoint, and the mania best-scores endpoint all returned HTTP 200. The profile included the stable user ID, username, PP, and global rank. The score query returned five plays with a PP value on the first play. Still verify key count, judgement fields, mods, chart retrieval, and OAuth ownership.
+- osu!mania account `2528257`: OAuth client credentials with the public scope, the mania profile endpoint, and the mania best-scores endpoint all returned HTTP 200. The profile included the stable user ID, username, PP, and global rank. The local importer stored 25 best scores and verified that chart `5203925` could be downloaded and identified as native 4K. OAuth ownership and calculator parity are still pending.
 - Quaver account `5137`: The public v1 full-profile route returned HTTP 200 with an application User-Agent. Its response included a stable user ID and separate 4K and 7K stats and rank fields. The tested v2 user URL and candidate v1 best-score URLs returned HTTP 404. Confirm the documented score and chart routes before implementing score import.
 - EtternaOnline account `zxuu`: The public profile page returned HTTP 404 while signed out. The cause and supported API access remain unverified. Preserve the profile link and last successful sync when a provider refresh fails.
 

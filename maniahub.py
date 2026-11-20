@@ -1,0 +1,302 @@
+"""Import public osu!mania stats and serve cached hub profiles."""
+
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+from hashlib import sha256
+from html import escape
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+from urllib.error import URLError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import Request, urlopen
+
+
+ROOT = Path(__file__).resolve().parent
+OSU = "https://osu.ppy.sh"
+SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+MAX_RESPONSE = 4 * 1024 * 1024
+
+
+def connect(database):
+    db = sqlite3.connect(database)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys = ON")
+    return db
+
+
+def credentials():
+    settings = {}
+    if (ROOT / ".env").is_file():
+        for line in (ROOT / ".env").read_text().splitlines():
+            key, separator, value = line.partition("=")
+            if separator and key.strip() in ("OSU_CLIENT_ID", "OSU_CLIENT_SECRET"):
+                settings[key.strip()] = value.strip().strip("\"'")
+    values = [os.environ.get(key, settings.get(key)) for key in
+              ("OSU_CLIENT_ID", "OSU_CLIENT_SECRET")]
+    if not all(values):
+        raise ValueError("Set OSU_CLIENT_ID and OSU_CLIENT_SECRET in the environment or .env.")
+    return values
+
+
+def request(path, *, token=None, form=None):
+    headers = {"User-Agent": "Maniahub/0.1", "X-API-Version": "20220705"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data = urlencode(form).encode() if form else None
+    if data:
+        headers["Content-Type"] = "application/x-www-form-urlencoded"
+    with urlopen(Request(OSU + path, data=data, headers=headers), timeout=15) as response:
+        content = response.read(MAX_RESPONSE + 1)
+    if len(content) > MAX_RESPONSE:
+        raise ValueError("osu! response exceeded the size limit.")
+    return content
+
+
+def fetch_osu(osu_id, limit):
+    client_id, client_secret = credentials()
+    auth = json.loads(request("/oauth/token", form={
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "grant_type": "client_credentials",
+        "scope": "public",
+    }))
+    token = auth["access_token"]
+    profile = json.loads(request(f"/api/v2/users/{osu_id}/mania", token=token))
+    scores = json.loads(request(
+        f"/api/v2/users/{osu_id}/scores/best?mode=mania&limit={limit}", token=token
+    ))
+    if profile.get("id") != osu_id or not profile.get("username") or not isinstance(scores, list):
+        raise ValueError("Unexpected osu! profile or score response.")
+    return profile, scores
+
+
+def fetch_chart(beatmap_id):
+    content = request(f"/osu/{beatmap_id}")
+    chart = content.decode("utf-8-sig")
+    if not chart.startswith("osu file format v") or "[HitObjects]" not in chart:
+        raise ValueError("The chart endpoint did not return an osu! beatmap.")
+    if not re.search(r"^Mode:\s*3\s*$", chart, re.MULTILINE):
+        raise ValueError("The chart is not native mania.")
+    if not re.search(r"^CircleSize:\s*4(?:\.0+)?\s*$", chart, re.MULTILINE):
+        raise ValueError("The chart does not have four keys.")
+    return content
+
+
+def import_profile(args):
+    profile, scores = fetch_osu(args.osu_id, args.limit)
+    stats = profile.get("statistics") or {}
+    rows = []
+    chart_id = None
+    for position, score in enumerate(scores, 1):
+        beatmap = score.get("beatmap") or {}
+        beatmapset = score.get("beatmapset") or {}
+        key_count = beatmap.get("cs") if beatmap.get("mode") == "mania" else None
+        beatmap_id = beatmap.get("id") or score.get("beatmap_id")
+        if chart_id is None and key_count == 4 and isinstance(beatmap_id, int):
+            chart_id = beatmap_id
+        rows.append((
+            args.slug, score["id"], position, beatmap_id, beatmapset.get("title"),
+            beatmap.get("version"), key_count, score.get("accuracy"), score.get("pp"),
+            json.dumps(score.get("mods") or []), json.dumps(score.get("statistics") or {}),
+            score.get("ended_at") or score.get("created_at"),
+        ))
+
+    args.database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(args.database)) as db:
+        db.executescript((ROOT / "schema.sql").read_text())
+        chart = None
+        if chart_id is not None and not db.execute(
+            "SELECT 1 FROM osu_charts WHERE beatmap_id = ?", (chart_id,)
+        ).fetchone():
+            try:
+                chart = fetch_chart(chart_id)
+            except (URLError, TimeoutError, ValueError):
+                print(f"Could not cache 4K beatmap {chart_id}. Profile import will continue.",
+                      file=sys.stderr)
+        with db:
+            db.execute("""
+                INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(slug) DO UPDATE SET username = excluded.username,
+                    pp = excluded.pp, global_rank = excluded.global_rank,
+                    synced_at = excluded.synced_at
+                WHERE profiles.osu_id = excluded.osu_id
+            """, (args.slug, args.osu_id, profile["username"], stats.get("pp"),
+                  stats.get("global_rank"), datetime.now(timezone.utc).isoformat(timespec="seconds")))
+            owner = db.execute("SELECT osu_id FROM profiles WHERE slug = ?", (args.slug,)).fetchone()
+            if owner["osu_id"] != args.osu_id:
+                raise ValueError("This slug already belongs to another osu! account.")
+            db.execute("DELETE FROM osu_scores WHERE profile_slug = ?", (args.slug,))
+            db.executemany("INSERT INTO osu_scores VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            for provider, handle in (("quaver", args.quaver_id), ("etterna", args.etterna)):
+                if handle:
+                    db.execute("""
+                        INSERT INTO profile_links VALUES (?, ?, ?)
+                        ON CONFLICT(profile_slug, provider) DO UPDATE SET handle = excluded.handle
+                    """, (args.slug, provider, str(handle)))
+            if chart is not None:
+                db.execute("INSERT OR REPLACE INTO osu_charts VALUES (?, ?, ?)",
+                           (chart_id, sha256(chart).hexdigest(), chart))
+        cached = chart_id is not None and db.execute(
+            "SELECT 1 FROM osu_charts WHERE beatmap_id = ?", (chart_id,)
+        ).fetchone()
+    print(f"Imported {profile['username']} and {len(rows)} mania scores at /u/{args.slug}.")
+    if cached:
+        print(f"Verified and cached native 4K beatmap {chart_id}.")
+
+
+def render_profile(profile, links, scores):
+    name = escape(profile["username"])
+    pp = f"{profile['pp']:,.2f}" if profile["pp"] is not None else "Unavailable"
+    rank = f"#{profile['global_rank']:,}" if profile["global_rank"] is not None else "Unavailable"
+    synced = datetime.fromisoformat(profile["synced_at"]).strftime("%b %d, %Y · %H:%M UTC")
+    cards = [f"""
+        <article class="game osu"><h2>osu!mania</h2>
+          <dl><div><dt>Performance</dt><dd>{pp} <small>pp</small></dd></div>
+              <div><dt>Global rank</dt><dd>{rank}</dd></div></dl>
+          <a href="{OSU}/users/{profile['osu_id']}/mania">Open osu! profile</a>
+        </article>"""]
+    for provider, label, origin in (
+        ("quaver", "Quaver", "https://quavergame.com/user/"),
+        ("etterna", "Etterna", "https://etternaonline.com/users/"),
+    ):
+        handle = links.get(provider)
+        detail = (f'<a href="{origin}{quote(handle, safe="")}">Open {label} profile</a>'
+                  if handle else "<span>Profile link pending</span>")
+        status = "Profile linked · Stats pending" if handle else "Stats pending"
+        cards.append(f'<article class="game {provider}"><h2>{label}</h2>'
+                     f'<p>{status}</p>{detail}</article>')
+
+    rows = []
+    for score in scores:
+        title = escape(score["title"] or "Untitled beatmap")
+        if score["beatmap_id"]:
+            title = f'<a href="{OSU}/beatmaps/{score["beatmap_id"]}">{title}</a>'
+        difficulty = escape(score["difficulty"] or "")
+        keys = f"{score['key_count']:g}K" if score["key_count"] else "—"
+        accuracy = f"{score['accuracy']:.2%}" if score["accuracy"] is not None else "—"
+        score_pp = f"{score['pp']:,.2f}" if score["pp"] is not None else "—"
+        mods = ", ".join(mod["acronym"] for mod in json.loads(score["mods"])
+                         if isinstance(mod, dict) and isinstance(mod.get("acronym"), str))
+        rows.append(f"<tr><td>{title}<span>{difficulty}</span></td><td>{keys}</td>"
+                    f"<td>{escape(mods) or '—'}</td><td>{accuracy}</td><td>{score_pp}</td></tr>")
+    rows_html = "".join(rows) or '<tr><td colspan="5">No best scores available.</td></tr>'
+    heading = f'<h1>{name}</h1><p>osu!mania synced {escape(synced)}</p>'
+    return page(name, heading + f"""
+      <section class="games" aria-label="Game profiles">{''.join(cards)}</section>
+      <section class="plays"><h2>osu!mania best plays</h2>
+        <div class="table-scroll"><table>
+          <thead><tr><th scope="col">Beatmap</th><th scope="col">Keys</th>
+            <th scope="col">Mods</th><th scope="col">Accuracy</th><th scope="col">PP</th></tr></thead>
+          <tbody>{rows_html}</tbody>
+        </table></div>
+      </section>""")
+
+
+def page(title, content):
+    return f"""<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} · ManiaHub</title><link rel="stylesheet" href="/style.css"></head>
+<body><header><div><a href="/">ManiaHub</a></div></header>
+<main>{content}</main></body></html>"""
+
+
+def serve(args):
+    args.database.parent.mkdir(parents=True, exist_ok=True)
+    with closing(connect(args.database)) as db:
+        db.executescript((ROOT / "schema.sql").read_text())
+    stylesheet = (ROOT / "style.css").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def send_content(self, status, body, content_type="text/html; charset=utf-8"):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; "
+                             "base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_GET(self):
+            path = urlsplit(self.path).path
+            if path == "/style.css":
+                self.send_content(200, stylesheet, "text/css; charset=utf-8")
+                return
+            with closing(connect(args.database)) as db, db:
+                db.execute("BEGIN")
+                if path == "/":
+                    profiles = db.execute("SELECT slug, username FROM profiles ORDER BY slug")
+                    items = "".join(f'<li><a href="/u/{row["slug"]}">{escape(row["username"])}</a></li>'
+                                    for row in profiles)
+                    body = "<h1>Player profiles</h1>" + (
+                        f'<ul class="profile-list">{items}</ul>' if items
+                        else "<p>No profiles have been imported yet.</p>"
+                    )
+                    self.send_content(200, page("Player profiles", body).encode())
+                    return
+                slug = path.removeprefix("/u/")
+                if path.startswith("/u/") and SLUG.fullmatch(slug):
+                    profile = db.execute("SELECT * FROM profiles WHERE slug = ?", (slug,)).fetchone()
+                    if profile:
+                        links = dict(db.execute(
+                            "SELECT provider, handle FROM profile_links WHERE profile_slug = ?", (slug,)
+                        ))
+                        scores = db.execute(
+                            "SELECT * FROM osu_scores WHERE profile_slug = ? ORDER BY position", (slug,)
+                        ).fetchall()
+                        self.send_content(200, render_profile(profile, links, scores).encode())
+                        return
+            self.send_content(404, page("Page unavailable", "<h1>Page unavailable</h1>").encode())
+
+        do_HEAD = do_GET
+
+    with ThreadingHTTPServer((args.host, args.port), Handler) as server:
+        print(f"http://{args.host}:{server.server_port}", flush=True)
+        server.serve_forever()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", type=Path, default=ROOT / "data/maniahub.sqlite3")
+    commands = parser.add_subparsers(dest="command", required=True)
+    sync = commands.add_parser("import-osu")
+    sync.add_argument("--osu-id", type=int, required=True)
+    sync.add_argument("--slug", required=True)
+    sync.add_argument("--quaver-id", type=int)
+    sync.add_argument("--etterna")
+    sync.add_argument("--limit", type=int, default=25)
+    web = commands.add_parser("serve")
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8000)
+    args = parser.parse_args()
+    try:
+        if args.command == "import-osu":
+            if not SLUG.fullmatch(args.slug) or not 1 <= args.limit <= 100:
+                parser.error("Use a lowercase URL slug and a score limit between 1 and 100.")
+            if args.osu_id < 1 or (args.quaver_id is not None and args.quaver_id < 1):
+                parser.error("Provider account IDs must be positive.")
+            import_profile(args)
+        else:
+            serve(args)
+    except URLError as error:
+        parser.exit(1, f"osu! request failed ({getattr(error, 'code', 'network error')}).\n")
+    except (KeyError, TypeError, json.JSONDecodeError):
+        parser.exit(1, "Unexpected osu! response.\n")
+    except sqlite3.IntegrityError:
+        parser.exit(1, "Import conflicts with a profile already stored in this database.\n")
+    except (ValueError, OSError) as error:
+        parser.exit(1, f"{error}\n")
+    except KeyboardInterrupt:
+        return
+
+
+if __name__ == "__main__":
+    main()
