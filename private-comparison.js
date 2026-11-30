@@ -59,13 +59,10 @@ function estimateFromSSR(play, model) {
     play.ssrEstimates = {};
     const ssr = play.ratings.etterna;
     for (const metric of ["pp", "quaver"]) {
-        const {fit, ssr: [min, max], residual} = model[metric];
+        const {fit, ssr: [min, max]} = model[metric];
         const center = fit[0] + fit[1] * Math.log1p(ssr);
-        const valueAt = offset => Math.max(0, Math.expm1(center + offset));
-        play.ssrEstimates[metric] = {
-            range: residual.map(valueAt), extrapolated: ssr < min || ssr > max
-        };
-        play.ratings[metric] = valueAt(0);
+        play.ssrEstimates[metric] = {extrapolated: ssr < min || ssr > max};
+        play.ratings[metric] = Math.max(0, Math.expm1(center));
     }
 }
 
@@ -76,10 +73,9 @@ function ratingText(play, metric) {
     }
     const estimate = play.ssrEstimates?.[metric];
     if (estimate) {
-        const scale = metric === "pp" ? 1 : 10;
-        const low = Math.floor(estimate.range[0] * scale) / scale;
-        const high = Math.ceil(estimate.range[1] * scale) / scale;
-        return `${low}–${high}${estimate.extrapolated ? "*" : "†"}`;
+        const increment = metric === "pp" ? 5 : 1;
+        const rounded = Math.round(play.ratings[metric] / increment) * increment;
+        return `≈ ${rounded.toLocaleString()}${estimate.extrapolated ? "*" : ""}`;
     }
     return text(play.ratings[metric]);
 }

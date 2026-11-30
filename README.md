@@ -21,7 +21,7 @@ original scores. The save stays on their device.
 My next milestone is to deploy the browser app on my server and keep it
 available around the clock. The preview can estimate osu!mania PP from a matching Etterna chart and the
 judgement data in a local save. Without charts, imported Etterna scores get
-rough PP and Quaver rating ranges from their SSR using a public 4K reference
+approximate PP and Quaver ratings from their SSR using a public 4K reference
 sample. The imported save stays in the browser.
 
 ## How the comparison works

@@ -140,11 +140,12 @@ The bundled server is for local development.
 
 The browser estimates PP and Quaver rating from SSR using
 `etterna-rating-model.json`. The bundled model fits 238 public 4K scores
-with native and chart-calculated ratings. The displayed ranges use the
-10th and 90th percentiles of prediction errors from five chart-grouped
-folds. They are reference ranges, with a separate marker for SSR outside
-the training span. The 7K preview uses the same 4K reference.
-Chart-backed PP estimates take precedence when available.
+with native and chart-calculated ratings. The table displays the fitted
+estimate rounded to the nearest 5 PP or 1 Quaver rating point. A marker
+identifies SSR outside the training span. The 7K preview uses the same
+4K reference. Chart-backed PP estimates take precedence when available.
+The model file records the 10th and 90th percentiles of prediction errors
+from five chart-grouped folds as calibration diagnostics.
 
 To regenerate the calibration from a database with the public score
 imports and matching MinaCalc v527 projections, run:
