@@ -135,10 +135,13 @@ th[aria-sort] { color: #edf2fb; }
 .comparison-controls fieldset legend { padding: 0; margin-bottom: .25rem; }
 .comparison-controls > label:last-child { margin-left: auto; }
 
-
 .comparison-table { min-width: 45rem; }
 .comparison-rating-column { width: 7.5rem; }
 .comparison-table tr > :first-child { white-space: nowrap; }
+.comparison-table tr > :nth-child(n + 3) {
+  text-align: center;
+  vertical-align: middle;
+}
 
 @media (max-width: 23rem) {
   #games-filter { grid-template-columns: 1fr; }
