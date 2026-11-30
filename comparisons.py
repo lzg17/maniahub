@@ -1,15 +1,21 @@
 """Run the native Quaver and MinaCalc calculators for cached mania charts."""
 
 from collections import defaultdict
+from contextvars import ContextVar
+from functools import lru_cache
 from hashlib import sha256
 import json
 import math
 import os
 from dataclasses import asdict
+from decimal import Decimal
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
+
+import osu_etterna
 
 
 QUAVER_VERSION = "Quaver.API 14f39cc9331d025470aa153a96fa33c130fe8e15"
@@ -26,6 +32,18 @@ QUAVER_SPEEDS = {
     **dict(zip(range(33, 43), (1.05, 1.15, 1.25, 1.35, 1.45, 1.55, 1.65, 1.75, 1.85, 1.95))),
 }
 QUAVER_NON_CHART_FLAGS = sum(1 << bit for bit in (0, 16, 17, 18, 20, 21, 44))
+
+comparison_deadline = ContextVar("comparison_deadline", default=None)
+
+
+def comparison_timeout(default):
+    deadline = comparison_deadline.get()
+    if deadline is None:
+        return default
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise TimeoutError("The comparison request timed out.")
+    return min(default, remaining)
 
 
 def quaver_score_rate(modifiers):
@@ -121,7 +139,7 @@ def run_quaver(content, extension, rate, dotnet=None, assembly=None, *, accuracy
         chart.write_bytes(content)
         percent = "0" if accuracy is None else str(accuracy * 100)
         result = subprocess.run([dotnet, str(assembly), str(chart), percent, str(rate)],
-                                capture_output=True, text=True, timeout=30, check=True)
+                                capture_output=True, text=True, timeout=comparison_timeout(30), check=True)
     return json.loads(result.stdout)
 
 
@@ -161,7 +179,7 @@ def osu_rating(notes, rate, keys, judgements):
         chart.write_bytes(content)
         command = [executable, str(chart), str(rate), ",".join(map(str, judgements))]
         result = subprocess.run(command,
-                                capture_output=True, text=True, timeout=30, check=True)
+                                capture_output=True, text=True, timeout=comparison_timeout(30), check=True)
     return float(result.stdout)
 
 
@@ -179,14 +197,36 @@ def etterna_skillsets(notes, rate, keys, accuracy):
         raise ValueError("MinaCalc could not evaluate this chart.") from error
 
 
+@lru_cache(maxsize=512)
+def cached_projection(target, version, content, notes, keys, rate, inputs):
+    skillsets = None
+    if target == "quaver":
+        value = quaver_rating(content, list(notes), None, None, rate, accuracy=Decimal(json.loads(inputs)))
+    elif target == "pp":
+        judgements = json.loads(inputs)
+        if sum(judgements) != len(notes) + sum(note[2] is not None for note in notes):
+            raise ValueError("The recorded judgements do not match this chart.")
+        value = osu_rating(notes, rate, keys, judgements)
+    elif version == osu_etterna.VERSION:
+        rows = mina_rows(osu_etterna.adjust_vibro(notes, rate))
+        skillsets = osu_etterna.skillsets(rows, rate, float(json.loads(inputs)))
+        value = skillsets["overall"]
+    else:
+        skillsets = etterna_skillsets(notes, rate, keys, Decimal(json.loads(inputs)))
+        value = skillsets["overall"]
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{target} returned an invalid rating.")
+    return value, json.dumps(skillsets, allow_nan=False) if skillsets is not None else None
+
+
 def recalculate_score(db, chart, keys, rate, provider, slug, score_id, target, accuracy,
-                      *, load_notes, judgements=None):
+                      *, load_notes, judgements=None, chart_library=False, version=None):
     if sha256(chart["content"]).hexdigest() != chart["sha256"]:
         raise ValueError("The cached chart does not match its stored hash.")
     if target == "pp" and judgements is None:
         raise ValueError("Recorded judgement counts are required to calculate osu!mania PP.")
     inputs = json.dumps(judgements if target == "pp" else str(accuracy))
-    version = VERSIONS[target]
+    version = version or VERSIONS[target]
     address = (slug, provider, score_id, target, chart["sha256"], rate, inputs, version)
     saved = db.execute("""
         SELECT rating FROM score_recalculations
@@ -196,25 +236,31 @@ def recalculate_score(db, chart, keys, rate, provider, slug, score_id, target, a
     layout = db.execute("SELECT 1 FROM chart_layouts WHERE chart_sha256 = ?", (chart["sha256"],)).fetchone()
     if saved is not None and layout:
         return saved["rating"]
-    notes = load_notes()
-    skillsets = None
-    if target == "quaver":
-        value = quaver_rating(chart["content"], notes, None, None, rate, accuracy=accuracy)
-    elif target == "pp":
-        if sum(judgements) != len(notes) + sum(note[2] is not None for note in notes):
-            raise ValueError("The recorded judgements do not match this chart.")
-        value = osu_rating(notes, rate, keys, judgements)
-    else:
-        skillsets = etterna_skillsets(notes, rate, keys, accuracy)
-        value = skillsets["overall"]
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{target} returned an invalid rating.")
+    if chart_library:
+        previous = db.execute("""
+            SELECT r.rating, r.skillsets, l.layout_sha256
+            FROM library.score_recalculations r
+            JOIN library.chart_layouts l USING (chart_sha256)
+            WHERE r.provider = ? AND r.score_id = ? AND r.target = ?
+                AND r.chart_sha256 = ? AND r.rate = ? AND r.input = ? AND r.calculator_version = ?
+            LIMIT 1
+        """, address[1:]).fetchone()
+        if previous is not None:
+            with db:
+                db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)",
+                           (chart["sha256"], previous["layout_sha256"]))
+                db.execute("INSERT OR REPLACE INTO score_recalculations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (*address, previous["rating"], previous["skillsets"]))
+            return previous["rating"]
+    notes = tuple(tuple(note) for note in load_notes())
+    value, skillsets = cached_projection(target, version, chart["content"] if target == "quaver" else None,
+                                         notes, keys, rate, inputs)
     with db:
         if not layout:
             db.execute("INSERT OR IGNORE INTO chart_layouts VALUES (?, ?)",
                        (chart["sha256"], chart_layout(notes, keys)))
         db.execute("INSERT OR REPLACE INTO score_recalculations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   (*address, value, json.dumps(skillsets, allow_nan=False) if skillsets is not None else None))
+                   (*address, value, skillsets))
     return value
 
 

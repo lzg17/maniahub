@@ -10,7 +10,7 @@
 <p id="comparison-status" role="status"></p>
 <section class="game etterna">
   <h2>Private Etterna save</h2>
-  <p>Open an Etterna save from your device to view its native scores in the table.</p>
+  <p>Open an Etterna save from your device to add its native scores to the comparison table.</p>
   <label>Key mode <select id="save-mode"><option value="4">4K</option><option value="7">7K</option></select></label>
   <label class="save-picker">Etterna save <input id="etterna-save" type="file" accept=".xml,.gz"></label>
   <p id="save-status" role="status"></p>
@@ -33,6 +33,14 @@
         <tbody id="comparison-plays"></tbody>
       </table>
     </div>
-    <p id="comparison-empty" hidden>No plays for this selection.</p>
+    <p id="comparison-coverage" aria-live="polite"></p>
   </section>
 </section>
+<p id="osu-etterna-method" class="coverage">
+  4K osu!mania to Etterna projections use MinaCalc from Etterna 0.72.3.
+  DT and HT use the recorded play rate. The MAX-to-300 ratio and chart OD windows
+  inform the estimated timing accuracy. Local vibro is adjusted and sustained
+  vibro is excluded. <span id="osu-etterna-count"></span>
+  <a href="https://mania-tracker.com/player/zxuu/skills">Mania Tracker’s method</a>
+  reports percentiles among its tracked players.
+</p>

@@ -26,10 +26,13 @@ cross-game calculations is still in development.
 
 ManiaHub displays each game's original ratings alongside cross-game
 calculations when the required inputs are available. The calculations use the
-chart, recorded playback rate, and score inputs. Quaver rating and Etterna SSR
-use recorded accuracy, while osu!mania PP uses judgement counts. The table
-rounds displayed accuracy to two decimal places. The calculators use the full
-recorded precision.
+chart, recorded playback rate, and score inputs. Quaver rating uses recorded
+accuracy, while osu!mania PP uses judgement counts.
+For 4K osu!mania plays, ManiaHub estimates Etterna SSR using the MAX-to-300
+ratio, the chart's OD timing windows, and MinaCalc from Etterna 0.72.3. It uses
+the recorded mod rate, adjusts short vibro sections, and excludes sustained
+vibro charts. The table rounds displayed accuracy to two decimal places. The
+calculators use the full recorded precision.
 
 The local server fetches public scores on demand and discards each comparison
 database after building the response. It uses the host's configured osu!

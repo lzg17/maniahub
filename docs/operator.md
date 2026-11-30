@@ -140,9 +140,11 @@ The bundled server is for local development.
 
 The import commands calculate projections after saving the native scores.
 They reuse completed osu!mania and Quaver source calculations by score,
-chart hash, rate, recorded inputs, and calculator version. Quaver and
-MinaCalc receive the recorded source accuracy. MinaCalc v527 receives tap
-and hold starts as chord masks. Quaver-to-osu! uses rosu-pp with lazer
+chart hash, rate, recorded inputs, and calculator version. The Quaver
+calculator and MinaCalc v527 use the source accuracy. The 4K osu!mania SSR
+estimate uses MinaCalc v505 with an accuracy goal estimated from the recorded
+judgements and native OD windows. Both MinaCalc adapters receive tap and hold
+starts as chord masks. Quaver-to-osu! uses rosu-pp with lazer
 scoring and OD 8. It maps the six recorded Quaver judgement counts by tier
 and requires their total to match the converted chart. These calculations
 use the play's speed mod when supported. Plays with unsupported chart-changing mods retain their native
@@ -166,6 +168,19 @@ Build the osu! projection adapter from ManiaHub.
 cargo build --locked --release --manifest-path calculators/osu/Cargo.toml
 install calculators/osu/target/release/maniahub-osu data/calculators/maniahub-osu
 ```
+
+For the 4K osu!mania to Etterna timing projection, extract the
+[Etterna v0.72.3 source](https://github.com/etternagame/etterna/archive/9a0b9fb94ea0c1f4d24b707bd00fad24d94d22ec.tar.gz)
+and build the separate calculator with a C++17 compiler.
+
+```sh
+python3 calculators/mina0723/build.py /path/to/extracted/etterna
+```
+
+The adapter writes `data/calculators/libmaniahub-mina0723.so`. Set
+`MANIAHUB_MINA0723` to use a library at another path. ManiaHub checks that the
+library reports MinaCalc v505. The build uses the upstream calculation defaults
+and omits the game's XML parameter editor.
 
 For MinaCalc, place the upstream `minacalc` Python package directory and
 `libminacalc_bindings.so` in `data/calculators/mina`. You can also set

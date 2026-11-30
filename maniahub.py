@@ -2,9 +2,10 @@
 
 import argparse
 from contextlib import closing, contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from functools import cache
+from functools import cache, lru_cache
 from hashlib import md5, sha256
 from hmac import compare_digest
 from html import escape
@@ -26,11 +27,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+import osu_etterna
 from account_projections import account_estimates
 from accuracy import classic_accuracy, display_percent, percent_text
 from comparisons import (
     OSU_VERSION, QUAVER_VERSION, VERSIONS, calculate, mania_notes, quaver_score_rate,
-    recalculate_score, run_quaver, score_rate,
+    comparison_deadline, comparison_timeout, recalculate_score, run_quaver, score_rate,
 )
 from etterna_charts import MAX_SIMFILE_BATCH, index_songs, index_uploaded_batch
 from etterna_local import (
@@ -47,12 +49,17 @@ OSU = "https://osu.ppy.sh"
 QUAVER = "https://api.quavergame.com"
 SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 MAX_RESPONSE = 4 * 1024 * 1024
+PRIVATE_PROVIDER_SECONDS = 10
+PRIVATE_PROJECTION_SECONDS = 4
+STREAMED_PROJECTION_SECONDS = 300
 GAMES = {"osu": "osu!mania", "quaver": "Quaver", "etterna": "Etterna"}
 METRICS = {"pp": "PP", "quaver": "Quaver rating", "etterna": "Etterna SSR"}
+osu_chart_lock = Lock()
+next_osu_chart_download = 0.0
 
 
-def connect(database):
-    db = sqlite3.connect(database)
+def connect(database, *, uri=False):
+    db = sqlite3.connect(database, uri=uri)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     return db
@@ -90,7 +97,8 @@ def request(path, *, token=None, form=None, origin=OSU):
     data = urlencode(form).encode() if form else None
     if data:
         headers["Content-Type"] = "application/x-www-form-urlencoded"
-    with urlopen(Request(origin + path, data=data, headers=headers), timeout=15) as response:
+    req = Request(origin + path, data=data, headers=headers)
+    with urlopen(req, timeout=comparison_timeout(15)) as response:
         content = response.read(MAX_RESPONSE + 1)
     if len(content) > MAX_RESPONSE:
         raise ValueError("osu! response exceeded the size limit.")
@@ -137,7 +145,12 @@ def fetch_osu(osu_id, limit):
     return profile, scores
 
 
+@lru_cache(maxsize=256)
 def fetch_chart(beatmap_id, keys):
+    global next_osu_chart_download
+    with osu_chart_lock:
+        sleep(max(0, next_osu_chart_download - monotonic()))
+        next_osu_chart_download = monotonic() + 1.1
     content = request(f"/osu/{beatmap_id}")
     chart = content.decode("utf-8-sig")
     if not chart.startswith("osu file format v") or "[HitObjects]" not in chart:
@@ -216,36 +229,44 @@ def import_profile(args):
                     """, (args.slug, provider, str(handle)))
         if not getattr(args, "connection", None):
             print(f"Imported {profile['username']} and {len(rows)} mania scores at /u/{args.slug}.", flush=True)
-        project_osu_scores(db, args.slug)
+        if not getattr(args, "defer_projections", False):
+            project_osu_scores(db, args.slug)
 
 
 def project_osu_scores(db, slug, keys=None):
+    for _ in iter_osu_projections(db, slug, keys):
+        pass
+
+
+def iter_osu_projections(db, slug, keys=None, *, chart_library=False):
     scores = db.execute("""
         SELECT s.score_id, s.beatmap_id, s.key_count, s.mods, s.statistics, s.accuracy, a.percent
         FROM osu_scores s LEFT JOIN native_score_accuracy a ON a.profile_slug = s.profile_slug
             AND a.provider = 'osu' AND a.key_count = s.key_count AND a.score_key = CAST(s.score_id AS TEXT)
         WHERE s.profile_slug = ? AND s.key_count IN (4, 7) AND s.beatmap_id IS NOT NULL
           AND (? IS NULL OR s.key_count = ?)
+        ORDER BY s.position
     """, (slug, keys, keys)).fetchall()
     scenarios = {}
     for score in scores:
         mods = json.loads(score["mods"])
         rate = score_rate(mods)
-        classic = classic_accuracy(json.loads(score["statistics"]), mods)
+        statistics = json.loads(score["statistics"])
+        classic = classic_accuracy(statistics, mods)
         accuracy = Decimal(classic[0]) / classic[1] if classic else source_goal(score)
         if rate is not None and accuracy is not None:
             scenarios.setdefault((score["beatmap_id"], score["key_count"]), []).append(
-                (score["score_id"], rate, accuracy)
+                (score["score_id"], rate, accuracy, statistics, mods)
             )
 
     completed = 0
-    next_download = monotonic() + 1.1
     for (beatmap_id, keys), plays in scenarios.items():
+        yield
+        if projection_time_expired():
+            return False
         chart = db.execute("SELECT * FROM osu_charts WHERE beatmap_id = ?", (beatmap_id,)).fetchone()
         if chart is None:
             try:
-                sleep(max(0, next_download - monotonic()))
-                next_download = monotonic() + 1.1
                 content = fetch_chart(beatmap_id, keys)
             except (URLError, TimeoutError, ValueError):
                 print(f"Beatmap {beatmap_id}: native {keys}K chart unavailable.", file=sys.stderr)
@@ -258,11 +279,20 @@ def project_osu_scores(db, slug, keys=None):
         def load_notes():
             return mania_notes(chart["content"], keys)
 
-        for score_id, rate, accuracy in plays:
+        for score_id, rate, accuracy, statistics, mods in plays:
             for target in ("quaver", "etterna"):
+                if projection_time_expired():
+                    return False
                 try:
+                    version = None
+                    goal = accuracy
+                    if target == "etterna" and keys == 4:
+                        goal = osu_etterna.estimate_goal(chart["content"], statistics, mods)
+                        version = osu_etterna.VERSION
                     recalculate_score(db, chart, keys, rate, "osu", slug, score_id, target,
-                                      accuracy, load_notes=load_notes)
+                                      goal, load_notes=load_notes, chart_library=chart_library, version=version)
+                except osu_etterna.SustainedVibro:
+                    continue
                 except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                     print(f"Beatmap {beatmap_id}: {target} unavailable ({type(error).__name__}).",
                           file=sys.stderr)
@@ -338,7 +368,8 @@ def import_quaver(args):
             db.execute("DELETE FROM native_score_accuracy WHERE profile_slug = ? AND provider = 'quaver'", (args.slug,))
             db.executemany("INSERT INTO native_score_accuracy VALUES (?, ?, ?, ?, ?)", display_accuracy.values())
         print(f"Imported Quaver account stats and {len(rows)} best plays at /u/{args.slug}.", flush=True)
-        project_quaver_scores(db, args.slug)
+        if not getattr(args, "defer_projections", False):
+            project_quaver_scores(db, args.slug)
 
 
 def quaver_best_scores(quaver_id, mode):
@@ -360,6 +391,11 @@ def quaver_best_scores(quaver_id, mode):
         page += 1
 
 
+def projection_time_expired():
+    deadline = comparison_deadline.get()
+    return deadline is not None and monotonic() >= deadline
+
+
 def source_goal(score):
     if score["percent"] is not None:
         return Decimal(score["percent"].removesuffix("%")) / 100
@@ -367,6 +403,27 @@ def source_goal(score):
 
 
 def project_quaver_scores(db, slug, keys=None):
+    for _ in iter_quaver_projections(db, slug, keys):
+        pass
+
+
+@lru_cache(maxsize=256)
+def fetch_quaver_chart(map_id, chart_md5):
+    content = request(f"/d/web/map/{map_id}", origin=QUAVER)
+    if md5(content, usedforsecurity=False).hexdigest() != chart_md5:
+        raise ValueError("The downloaded chart did not match the score's map hash.")
+    return content
+
+
+@lru_cache(maxsize=256)
+def parse_quaver_notes(content, keys):
+    parsed = run_quaver(content, "qua", 1.0)
+    if parsed["keys"] != keys or not parsed["notes"]:
+        raise ValueError("The chart does not match the score's key mode.")
+    return tuple(tuple(note) for note in parsed["notes"])
+
+
+def iter_quaver_projections(db, slug, keys=None, *, chart_library=False):
     scenarios = db.execute("""
         SELECT s.map_id, s.key_count, src.map_md5, src.rate, s.score_id, s.accuracy, a.percent, j.counts
         FROM quaver_scores s JOIN quaver_score_charts src USING (profile_slug, score_id)
@@ -375,18 +432,20 @@ def project_quaver_scores(db, slug, keys=None):
         LEFT JOIN quaver_score_judgements j ON j.profile_slug = s.profile_slug AND j.score_id = s.score_id
         WHERE s.profile_slug = ? AND s.map_id IS NOT NULL AND src.rate IS NOT NULL
           AND (? IS NULL OR s.key_count = ?)
+        ORDER BY s.rating DESC, s.score_id
     """, (slug, keys, keys)).fetchall()
     completed = 0
     for scenario in scenarios:
+        yield
+        if projection_time_expired():
+            return False
         map_id, keys, chart_md5, rate, score_id, *_ = scenario
         accuracy = source_goal(scenario)
         judgements = json.loads(scenario["counts"]) if scenario["counts"] is not None else None
         chart = db.execute("SELECT * FROM quaver_charts WHERE map_md5 = ?", (chart_md5,)).fetchone()
         if chart is None:
             try:
-                content = request(f"/d/web/map/{map_id}", origin=QUAVER)
-                if md5(content, usedforsecurity=False).hexdigest() != chart_md5:
-                    raise ValueError("The downloaded chart did not match the score's map hash.")
+                content = fetch_quaver_chart(map_id, chart_md5)
             except (URLError, TimeoutError, ValueError):
                 print(f"Quaver map {map_id}: original chart unavailable.", file=sys.stderr)
                 continue
@@ -397,17 +456,17 @@ def project_quaver_scores(db, slug, keys=None):
 
         @cache
         def load_notes():
-            parsed = run_quaver(chart["content"], "qua", 1.0)
-            if parsed["keys"] != keys or not parsed["notes"]:
-                raise ValueError("The chart does not match the score's key mode.")
-            return parsed["notes"]
+            return parse_quaver_notes(chart["content"], keys)
 
         for target in ("pp", "etterna"):
+            if projection_time_expired():
+                return False
             if (target == "pp" and judgements is None) or (target == "etterna" and accuracy is None):
                 continue
             try:
                 recalculate_score(db, chart, keys, rate, "quaver", slug, score_id, target,
-                                  accuracy, load_notes=load_notes, judgements=judgements)
+                                  accuracy, load_notes=load_notes, judgements=judgements,
+                                  chart_library=chart_library)
             except (ImportError, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"Quaver map {map_id}: {target} unavailable ({type(error).__name__}).", file=sys.stderr)
             else:
@@ -467,7 +526,10 @@ def load_plays(db, slug, keys):
     """, (slug, keys))}
     recalculations = {}
     for row in db.execute("SELECT * FROM score_recalculations WHERE profile_slug = ?", (slug,)):
-        if VERSIONS[row["target"]] == row["calculator_version"]:
+        version = VERSIONS[row["target"]]
+        if row["provider"] == "osu" and row["target"] == "etterna" and keys == 4:
+            version = osu_etterna.VERSION
+        if version == row["calculator_version"]:
             address = (row["provider"], row["score_id"], row["chart_sha256"], row["rate"])
             recalculations.setdefault(address, {})[row["target"]] = row
 
@@ -874,7 +936,7 @@ def comparison_accuracy(play):
     return play["accuracy"] * 100 if play["accuracy"] is not None else None
 
 
-def private_comparison(payload):
+def private_comparison(payload, *, publish=None, chart_library=None):
     if not isinstance(payload, dict):
         raise ValueError("Expected profile inputs.")
     handles = {game: comparison_handle(game, payload.get(game, "")) for game in GAMES}
@@ -882,16 +944,18 @@ def private_comparison(payload):
         raise ValueError("Enter at least one profile.")
     slug = "comparison"
     errors = {}
-    with closing(connect(":memory:")) as db:
+    with closing(connect(":memory:", uri=True)) as db:
         db.execute("PRAGMA temp_store = MEMORY")
         db.executescript((ROOT / "schema.sql").read_text())
         with db:
             db.execute("INSERT INTO profiles VALUES (?, 0, '', NULL, NULL, '')", (slug,))
         args = SimpleNamespace(connection=db, slug=slug, limit=None, quaver_id=None, etterna=None,
-                               local_profile=None)
+                               local_profile=None, defer_projections=True)
+        imported = set()
         for game, handle in handles.items():
             if not handle:
                 continue
+            deadline = comparison_deadline.set(monotonic() + PRIVATE_PROVIDER_SECONDS)
             try:
                 token = quote(handle, safe="")
                 if game == "osu":
@@ -922,22 +986,115 @@ def private_comparison(payload):
             except (URLError, OSError, ValueError, KeyError, TypeError):
                 errors[game] = ("Public Etterna stats are unavailable. You can open your local save below."
                                 if game == "etterna" else f"Could not load the {GAMES[game]} profile.")
-        modes = {}
-        for keys in (4, 7):
-            plays = load_plays(db, slug, keys)
-            _, _, official = profile_stats(db, slug, keys)
-            modes[keys] = {
-                "official": official,
-                "projected": {game: value[0] for game, value in account_estimates(plays, official).items()},
-                "plays": [{
-                    "game": play["game"],
-                    "title": play.get("title") or play.get("song") or "Unknown chart",
-                    "difficulty": play.get("difficulty"),
-                    "accuracy": comparison_accuracy(play),
-                    "mods": play["mods"],
-                    "ratings": play["ratings"],
-                } for play in plays],
-            }
+            else:
+                imported.add(game)
+            finally:
+                comparison_deadline.reset(deadline)
+        has_cached_results = False
+        if chart_library is not None and chart_library.is_file():
+            try:
+                db.execute("ATTACH DATABASE ? AS library", (chart_library.resolve().as_uri() + "?mode=ro",))
+                with db:
+                    for table, key, scores in (
+                        ("osu_charts", "beatmap_id", "osu_scores"),
+                        ("quaver_charts", "map_md5", "quaver_score_charts"),
+                    ):
+                        db.execute(f"""
+                            INSERT OR IGNORE INTO main.{table}
+                            SELECT * FROM library.{table}
+                            WHERE {key} IN (SELECT {key} FROM main.{scores})
+                        """)
+                has_cached_results = db.execute("""
+                    SELECT count(*) FROM library.sqlite_schema
+                    WHERE type = 'table' AND name IN ('score_recalculations', 'chart_layouts')
+                """).fetchone()[0] == 2
+            except sqlite3.OperationalError as error:
+                print(f"Could not read the local chart library: {error}", file=sys.stderr)
+        if publish is not None:
+            publish(comparison_snapshot(db, slug, errors))
+            next_update = monotonic() + 1
+            work = {game: project(db, slug, chart_library=has_cached_results) for game, project in
+                    (("osu", iter_osu_projections), ("quaver", iter_quaver_projections))
+                    if game in imported}
+            deadline = comparison_deadline.set(monotonic() + STREAMED_PROJECTION_SECONDS)
+            try:
+                while work:
+                    for game, steps in tuple(work.items()):
+                        try:
+                            next(steps)
+                        except StopIteration as result:
+                            del work[game]
+                            if result.value is False or projection_time_expired():
+                                errors[game] = f"Some {GAMES[game]} cross-game ratings are still missing."
+                    if monotonic() >= next_update:
+                        publish(comparison_snapshot(db, slug, errors))
+                        next_update = monotonic() + 1
+            finally:
+                comparison_deadline.reset(deadline)
+        else:
+            for game, project in (("osu", project_osu_scores), ("quaver", project_quaver_scores)):
+                if game not in imported:
+                    continue
+                deadline = comparison_deadline.set(monotonic() + PRIVATE_PROJECTION_SECONDS)
+                try:
+                    project(db, slug)
+                    if projection_time_expired():
+                        errors[game] = f"Some {GAMES[game]} cross-game ratings are still missing."
+                finally:
+                    comparison_deadline.reset(deadline)
+        result = comparison_snapshot(db, slug, errors)
+        if publish is not None:
+            if any(mode["projected"] for mode in result["modes"].values()):
+                publish({**result, "ranking": True})
+                add_comparison_ranks(result)
+        return result
+
+
+def add_comparison_ranks(result):
+    with ThreadPoolExecutor(max_workers=5) as workers:
+        pending = []
+        for keys, mode in result["modes"].items():
+            ranks = mode["projected_ranks"] = {}
+            for game, rating in mode["projected"].items():
+                job = workers.submit(comparison_rank, game, keys, rating, mode["official"])
+                pending.append((job, ranks, game))
+        for job, ranks, game in pending:
+            ranks[game] = job.result()
+
+
+def comparison_rank(game, keys, rating, official):
+    if game == "etterna" and keys != 4:
+        return "Unavailable"
+    deadline = comparison_deadline.set(monotonic() + 8)
+    try:
+        return rank_text(rank_sample(game, keys, rating, request,
+                                     osu_token() if game == "osu" else None, official))
+    except (URLError, OSError, ValueError, KeyError, TypeError):
+        return "Unavailable"
+    finally:
+        comparison_deadline.reset(deadline)
+
+
+def comparison_snapshot(db, slug, errors):
+    modes = {}
+    for keys in (4, 7):
+        plays = load_plays(db, slug, keys)
+        _, _, official = profile_stats(db, slug, keys)
+        modes[keys] = {
+            "official": official,
+            "osu_etterna_plays": sum(
+                play["game"] == "osu" and "etterna" in play["projected"] for play in plays
+            ) if keys == 4 else 0,
+            "projected": {game: value[0] for game, value in account_estimates(plays, official).items()},
+            "plays": [{
+                "game": play["game"],
+                "title": play.get("title") or play.get("song") or "Unknown chart",
+                "difficulty": play.get("difficulty"),
+                "accuracy": comparison_accuracy(play),
+                "mods": play["mods"],
+                "ratings": play["ratings"],
+            } for play in plays],
+        }
     return {"modes": modes, "errors": errors}
 
 
@@ -1018,12 +1175,37 @@ def serve(args):
                 if not refresh_lock.acquire(blocking=False):
                     self.send_json(429, {"error": "A comparison is running. Try again shortly."})
                     return
+                streaming = self.headers.get("Accept") == "application/x-ndjson"
+                started = False
+
+                def send_update(data, *, done=False):
+                    nonlocal started
+                    if not started:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/x-ndjson")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Accel-Buffering", "no")
+                        self.end_headers()
+                        started = True
+                    self.wfile.write((json.dumps({**data, "done": done}) + "\n").encode())
+                    self.wfile.flush()
+
                 try:
-                    result = private_comparison(json.loads(self.rfile.read(length)))
+                    payload = json.loads(self.rfile.read(length))
+                    result = private_comparison(payload, publish=send_update if streaming else None,
+                                                chart_library=args.database)
+                    if streaming:
+                        send_update(result, done=True)
+                    else:
+                        self.send_json(200, result)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
                 except (UnicodeError, ValueError, TypeError):
-                    self.send_json(400, {"error": "Enter a valid username or profile link."})
-                else:
-                    self.send_json(200, result)
+                    message = {"error": "Enter a valid username or profile link."}
+                    if started:
+                        send_update(message, done=True)
+                    else:
+                        self.send_json(400, message)
                 finally:
                     refresh_lock.release()
                 return

@@ -1,6 +1,7 @@
 """Look up rating thresholds using a bounded number of public leaderboard pages."""
 
 import json
+from urllib.error import URLError
 from urllib.parse import urlencode
 
 from account_projections import rank_bounds
@@ -56,16 +57,30 @@ def rank_sample(game, keys, rating, request, token, official):
             else:
                 break
 
-    if game == "etterna":
-        samples.extend(fetch(1))
-    limit = etterna_pages or (
-        200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
-    )
-    search(limit)
-    if game == "osu":
-        for country in ("US", "KR"):
-            first, last = rank_bounds(rating, samples)
-            if last is not None and last - first <= 10:
-                break
-            search(200, country, budget=8)
-    return rank_bounds(rating, samples) if samples else None
+    try:
+        if game == "etterna":
+            samples.extend(fetch(1))
+        limit = etterna_pages or (
+            200 if game == "osu" else (max(200, (native_rank + 49) // 50) if native_rank else 200)
+        )
+        search(limit)
+        if game == "osu":
+            for country in ("US", "KR"):
+                first, last = rank_bounds(rating, samples)
+                if last is not None and last - first <= 10:
+                    break
+                search(200, country, budget=8)
+    except (TimeoutError, URLError):
+        if not samples:
+            raise
+    if not samples:
+        return None
+    bounds = rank_bounds(rating, samples)
+    if bounds == (1, None):
+        above = min((sample for sample in samples if sample[1] > rating),
+                    key=lambda sample: sample[1], default=None)
+        below = max((sample for sample in samples if sample[1] <= rating),
+                    key=lambda sample: sample[1], default=None)
+        if above and below:
+            return min(above[0], below[0]), max(above[0], below[0])
+    return bounds

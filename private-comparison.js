@@ -20,26 +20,46 @@ let modes = {};
 let request = null;
 let saveRead = 0;
 
-function render() {
-    results.hidden = !Object.keys(modes).length && !saves.size;
-    const current = modes[mode.value] || {};
-    const selected = new Set([...filter.querySelectorAll(":checked")].map(input => input.value));
-    const plays = [...(current.plays || []), ...(saves.get(mode.value) || [])]
-        .filter(play => selected.has(play.game));
-    const rating = play => play.ratings[sort.value] ?? -1;
-    plays.sort((a, b) => rating(b) - rating(a));
+function chartName(play) {
+    return [play.title, play.difficulty].filter(Boolean).join(" · ");
+}
+
+function accuracyText(play) {
+    return play.accuracy == null ? "—" : text(play.accuracy) + "%";
+}
+
+function renderRows(target, plays, cells) {
     const rows = document.createDocumentFragment();
     for (const play of plays) {
         const row = document.createElement("tr");
-        for (const value of [names[play.game], [play.title, play.difficulty].filter(Boolean).join(" · "),
-            play.mods || "—", play.accuracy == null ? "—" : text(play.accuracy) + "%",
-            ...metrics.map(metric => text(play.ratings[metric]))]) {
+        for (const value of cells(play)) {
             row.insertCell().textContent = value;
         }
         rows.append(row);
     }
-    document.querySelector("#comparison-plays").replaceChildren(rows);
-    document.querySelector("#comparison-empty").hidden = plays.length > 0;
+    document.querySelector(target).replaceChildren(rows);
+}
+
+function render() {
+    results.hidden = !Object.keys(modes).length && !saves.size;
+    const current = modes[mode.value] || {};
+    const count = current.osu_etterna_plays;
+    document.querySelector("#osu-etterna-count").textContent = count
+        ? `Rated from ${count} osu!mania top ${count === 1 ? "play" : "plays"}.` : "";
+    const selected = new Set([...filter.querySelectorAll(":checked")].map(input => input.value));
+    const candidates = (current.plays || []).filter(play => selected.has(play.game));
+    const complete = candidates.filter(play => metrics.every(metric => Number.isFinite(play.ratings[metric])));
+    const imported = selected.has("etterna") ? (saves.get(mode.value) || []) : [];
+    const plays = [...complete, ...imported];
+    plays.sort((a, b) => (b.ratings[sort.value] ?? -1) - (a.ratings[sort.value] ?? -1));
+    renderRows("#comparison-plays", plays, play =>
+        [names[play.game], chartName(play), play.mods || "—", accuracyText(play),
+            ...metrics.map(metric => play.ratings[metric] == null && play.local
+                ? "Needs chart/replay" : text(play.ratings[metric]))]);
+    document.querySelector("#comparison-coverage").textContent = [
+        candidates.length ? `Showing ${complete.length} of ${candidates.length} public scores with all three ratings.` : "",
+        imported.length ? `Showing ${imported.length} scores from your Etterna save.` : ""
+    ].filter(Boolean).join(" ") || "No scores for this selection.";
 
     const cards = document.createDocumentFragment();
     for (const [game, name] of Object.entries(names)) {
@@ -56,7 +76,8 @@ function render() {
         card.append(heading, ratingLine);
         if (projected != null) {
             const comparisonLine = document.createElement("p");
-            comparisonLine.textContent = `Projected rating ${text(projected)}`;
+            const rank = current.projected_ranks?.[game] ?? "calculating…";
+            comparisonLine.textContent = `Projected rating ${text(projected)} · Rank ${rank}`;
             card.append(comparisonLine);
         }
         cards.append(card);
@@ -69,20 +90,44 @@ form.addEventListener("submit", async event => {
     if (request) return;
     const active = new AbortController();
     request = active;
-    status.textContent = "Loading public scores and calculating ratings…";
+    status.textContent = "Loading public scores…";
     try {
         const response = await fetch("/compare", {
             method: "POST",
-            headers: {"Content-Type": "application/json"},
+            headers: {"Content-Type": "application/json", "Accept": "application/x-ndjson"},
             body: JSON.stringify(Object.fromEntries(new FormData(form))),
             signal: active.signal
         });
-        const data = await response.json();
-        if (request !== active) return;
-        if (!response.ok) throw new Error(data.error || "Comparison unavailable.");
-        modes = data.modes;
-        status.textContent = Object.values(data.errors).join(" ");
-        render();
+        if (!response.ok) {
+            const data = await response.json();
+            throw new Error(data.error || "Comparison unavailable.");
+        }
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let pending = "";
+        try {
+            for (;;) {
+                const {done, value} = await reader.read();
+                if (request !== active) return;
+                if (done) throw new Error("The comparison stopped before all ratings were calculated.");
+                pending += value;
+                const lines = pending.split("\n");
+                pending = lines.pop();
+                for (const line of lines) {
+                    const data = JSON.parse(line);
+                    if (data.error) throw new Error(data.error);
+                    modes = data.modes;
+                    status.textContent = [
+                        ...Object.values(data.errors),
+                        ...(data.done ? [] : [data.ranking ? "Looking up projected ranks…"
+                            : "Calculating cross-game ratings… Scores appear when all three ratings are ready."])
+                    ].join(" ");
+                    render();
+                    if (data.done) return;
+                }
+            }
+        } finally {
+            await reader.cancel();
+        }
     } catch (error) {
         if (request === active) status.textContent = error.message;
     } finally {
@@ -106,7 +151,7 @@ form.addEventListener("reset", clearComparison);
 window.addEventListener("pagehide", () => {
     form.reset();
 });
-for (const control of [mode, sort, filter]) control.addEventListener("change", render);
+for (const control of [mode, sort, filter, saveMode]) control.addEventListener("change", render);
 
 async function readSave(file) {
     const limit = 64 * 1024 * 1024;
@@ -153,7 +198,7 @@ async function readSave(file) {
                 const wife = field(score, "WifeScore");
                 const accuracy = wife?.trim() ? Number(wife) : NaN;
                 const play = {
-                    game: "etterna", title: chart.getAttribute("Song") || "Unknown chart",
+                    game: "etterna", local: true, title: chart.getAttribute("Song") || "Unknown chart",
                     difficulty: chart.getAttribute("Steps"), mods: text(rate) + "×",
                     accuracy: wife != null && accuracy >= 0 && accuracy <= 1 ? accuracy * 100 : null,
                     ratings: {etterna: ssr}
@@ -185,8 +230,11 @@ save.addEventListener("change", async () => {
         if (currentRead !== saveRead) return;
         saves.set(keys, plays);
         mode.value = keys;
+        filter.querySelector('[value="etterna"]').checked = true;
+        if (!Object.keys(modes).length) sort.value = "etterna";
         saveStatus.textContent = `${plays.length} Etterna plays loaded for ${keys}K.`;
         render();
+        if (plays.length) results.scrollIntoView({block: "start"});
     } catch (error) {
         if (currentRead === saveRead) saveStatus.textContent = error.message;
     } finally {
