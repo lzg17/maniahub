@@ -43,9 +43,6 @@ function renderRows(target, plays, cells) {
 function render() {
     results.hidden = !Object.keys(modes).length && !saves.size;
     const current = modes[mode.value] || {};
-    const count = current.osu_etterna_plays;
-    document.querySelector("#osu-etterna-count").textContent = count
-        ? `Rated from ${count} osu!mania top ${count === 1 ? "play" : "plays"}.` : "";
     const selected = new Set([...filter.querySelectorAll(":checked")].map(input => input.value));
     const candidates = (current.plays || []).filter(play => selected.has(play.game));
     const complete = candidates.filter(play => metrics.every(metric => Number.isFinite(play.ratings[metric])));

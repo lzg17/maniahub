@@ -1082,9 +1082,6 @@ def comparison_snapshot(db, slug, errors):
         _, _, official = profile_stats(db, slug, keys)
         modes[keys] = {
             "official": official,
-            "osu_etterna_plays": sum(
-                play["game"] == "osu" and "etterna" in play["projected"] for play in plays
-            ) if keys == 4 else 0,
             "projected": {game: value[0] for game, value in account_estimates(plays, official).items()},
             "plays": [{
                 "game": play["game"],
