@@ -228,12 +228,6 @@ def save_pairing(db, slug, keys, chart_key, chart):
         """, (chart["sha256"], slug, keys, chart_key))
 
 
-def estimate_osu_pp(notes, rate, keys, evidence, replay=None):
-    histograms = target_histograms(evidence, len(notes),
-                                  sum(end is not None for _, _, end in notes), replay)
-    return [osu_rating(notes, rate, keys, mix) for mix in histograms["pp"]]
-
-
 def recalculate_local_charts(db, slug, keys):
     scenarios = db.execute("""
         SELECT s.score_key, s.rate, c.sha256, i.evidence, r.judgements, s.accuracy, a.percent
@@ -267,7 +261,11 @@ def recalculate_local_charts(db, slug, keys):
                     if evidence is None:
                         continue
                     exact = replay and replay["evidence"] == evidence
-                    values = estimate_osu_pp(notes, rate, keys, evidence, replay["counts"] if exact else None)
+                    histograms = target_histograms(
+                        evidence, len(notes), sum(end is not None for _, _, end in notes),
+                        replay["counts"] if exact else None,
+                    )
+                    values = [osu_rating(notes, rate, keys, mix) for mix in histograms["pp"]]
                     basis = "replay" if exact else "judgements"
                 else:
                     if accuracy is None:

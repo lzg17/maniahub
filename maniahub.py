@@ -39,7 +39,6 @@ from etterna_local import (
     MAX_PROFILE_SIZE, import_local_profile, import_replay, read_profile, read_profile_stream,
     recalculate_local_charts, resolve_local_charts,
 )
-from etterna_preview import preview_pp
 from leaderboard import rank_sample
 from timing_estimates import MODEL_VERSION
 
@@ -1119,7 +1118,6 @@ def serve(args):
     }
     upload_token = token_urlsafe(32)
     refresh_lock = Lock()
-    etterna_pp_lock = Lock()
 
     def loopback(host):
         if host == "localhost":
@@ -1160,32 +1158,8 @@ def serve(args):
         def send_json(self, status, payload):
             self.send_content(status, json.dumps(payload).encode(), "application/json")
 
-        def estimate_etterna_pp(self):
-            try:
-                size = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                size = 0
-            if not 0 < size <= MAX_SIMFILE_BATCH or self.headers.get_content_type() != "application/json":
-                self.send_json(400, {"error": "Choose Etterna charts and scores within the upload limit."})
-                return
-            if not etterna_pp_lock.acquire(blocking=False):
-                self.send_json(429, {"error": "An Etterna PP estimate is already running. Try again shortly."})
-                return
-            deadline = comparison_deadline.set(monotonic() + 45)
-            try:
-                result = preview_pp(json.loads(self.rfile.read(size)), args.database, args.etterna_charts_dir)
-                self.send_json(200, result)
-            except (UnicodeError, ValueError) as error:
-                self.send_json(400, {"error": str(error)})
-            finally:
-                comparison_deadline.reset(deadline)
-                etterna_pp_lock.release()
-
         def do_POST(self):
             if args.private:
-                if self.path == "/etterna-pp":
-                    self.estimate_etterna_pp()
-                    return
                 if self.path != "/compare":
                     self.send_json(404, {"error": "Page unavailable."})
                     return

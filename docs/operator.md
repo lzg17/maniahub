@@ -143,7 +143,7 @@ The browser estimates PP and Quaver rating from SSR using
 with native and chart-calculated ratings. The table displays the fitted
 estimate rounded to the nearest 5 PP or 1 Quaver rating point. A marker
 identifies SSR outside the training span. The 7K preview uses the same
-4K reference. Chart-backed PP estimates take precedence when available.
+4K reference.
 The model file records the 10th and 90th percentiles of prediction errors
 from five chart-grouped folds as calibration diagnostics.
 
