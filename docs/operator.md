@@ -136,6 +136,23 @@ leaderboard's displayed pages, it also checks global ranks returned by
 the country-filtered variant leaderboards.
 The bundled server is for local development.
 
+## Chart-free Etterna estimates
+
+The browser estimates PP and Quaver rating from SSR using
+`etterna-rating-model.json`. The bundled model fits 238 public 4K scores
+with native and chart-calculated ratings. The displayed ranges use the
+10th and 90th percentiles of prediction errors from five chart-grouped
+folds. They are reference ranges, with a separate marker for SSR outside
+the training span. The 7K preview uses the same 4K reference.
+Chart-backed PP estimates take precedence when available.
+
+To regenerate the calibration from a database with the public score
+imports and matching MinaCalc v527 projections, run:
+
+```sh
+python3 scripts/calibrate_etterna_ratings.py data/maniahub.sqlite3 > etterna-rating-model.json
+```
+
 ## Configure automatic chart comparisons
 
 The import commands calculate projections after saving the native scores.

@@ -1113,6 +1113,7 @@ def serve(args):
     private_home = (ROOT / "private-comparison.html").read_text() if args.private else None
     assets = {
         "/style.css": ((ROOT / "style.css").read_bytes(), "text/css; charset=utf-8"),
+        "/etterna-rating-model.json": ((ROOT / "etterna-rating-model.json").read_bytes(), "application/json"),
         **{f"/{name}": ((ROOT / name).read_bytes(), "text/javascript; charset=utf-8")
            for name in ("play-filters.js", "etterna-upload.js", "private-comparison.js")},
     }

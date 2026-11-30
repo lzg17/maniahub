@@ -15,11 +15,11 @@
   <label class="save-picker">Etterna save <input id="etterna-save" type="file" accept=".xml,.gz"></label>
   <p id="save-status" role="status"></p>
   <div id="etterna-pp-controls" hidden>
-    <p>Estimate osu!mania PP at 0.75×, 1.00×, or 1.50×. Use the server’s chart library
+    <p>Refine the osu!mania PP estimate at 0.75×, 1.00×, or 1.50×. Use the server’s chart library
       or choose the original <code>.sm</code> or <code>.ssc</code> files. The server receives
       the chart keys, rates, and judgement data needed for the estimate.</p>
     <label>Original charts <input id="etterna-pp-charts" type="file" accept=".sm,.ssc" multiple></label>
-    <button type="button" id="etterna-pp-button">Estimate PP</button>
+    <button type="button" id="etterna-pp-button">Refine PP with charts</button>
     <p id="etterna-pp-status" role="status"></p>
   </div>
 </section>
@@ -43,5 +43,9 @@
       </table>
     </div>
     <p id="comparison-coverage" aria-live="polite"></p>
+    <p id="etterna-estimate-note" hidden>
+      † Rough ranges estimated from Etterna SSR using a 4K reference sample.
+      * Extrapolated beyond the sample’s SSR range.
+    </p>
   </section>
 </section>

@@ -24,6 +24,7 @@ let modes = {};
 let request = null;
 let saveRead = 0;
 let ppRequest = null;
+let etternaRatingModel;
 
 function chartName(play) {
     return [play.title, play.difficulty].filter(Boolean).join(" · ");
@@ -45,19 +46,40 @@ function renderRows(target, plays, cells) {
     document.querySelector(target).replaceChildren(rows);
 }
 
+async function loadEtternaRatingModel() {
+    if (!etternaRatingModel) {
+        const response = await fetch("/etterna-rating-model.json");
+        if (!response.ok) throw new Error("SSR estimates are temporarily unavailable.");
+        etternaRatingModel = await response.json();
+    }
+    return etternaRatingModel;
+}
+
+function estimateFromSSR(play, model) {
+    play.ssrEstimates = {};
+    const ssr = play.ratings.etterna;
+    for (const metric of ["pp", "quaver"]) {
+        const {fit, ssr: [min, max], residual} = model[metric];
+        const center = fit[0] + fit[1] * Math.log1p(ssr);
+        const valueAt = offset => Math.max(0, Math.expm1(center + offset));
+        play.ssrEstimates[metric] = {
+            range: residual.map(valueAt), extrapolated: ssr < min || ssr > max
+        };
+        play.ratings[metric] = valueAt(0);
+    }
+}
+
 function ratingText(play, metric) {
     if (metric === "pp" && play.ppRange) {
         const [low, high] = play.ppRange.map(text);
         return low === high ? `≈ ${low}` : `≈ ${low}–${high}`;
     }
-    if (play.local && play.ratings[metric] == null) {
-        if (metric !== "pp") return "Needs chart/replay";
-        return ({
-            missing_chart: "Needs chart",
-            missing_judgements: "Needs judgements",
-            unsupported_rate: "Unsupported rate",
-            unavailable: "Unavailable"
-        })[play.ppStatus] || "Estimate PP";
+    const estimate = play.ssrEstimates?.[metric];
+    if (estimate) {
+        const scale = metric === "pp" ? 1 : 10;
+        const low = Math.floor(estimate.range[0] * scale) / scale;
+        const high = Math.ceil(estimate.range[1] * scale) / scale;
+        return `${low}–${high}${estimate.extrapolated ? "*" : "†"}`;
     }
     return text(play.ratings[metric]);
 }
@@ -72,6 +94,8 @@ function render() {
     const complete = candidates.filter(play => metrics.every(metric => Number.isFinite(play.ratings[metric])));
     const imported = selected.has("etterna") ? (saves.get(mode.value) || []) : [];
     const plays = [...complete, ...imported];
+    document.querySelector("#etterna-estimate-note").hidden =
+        !imported.some(play => play.ssrEstimates);
     plays.sort((a, b) => (b.ratings[sort.value] ?? -1) - (a.ratings[sort.value] ?? -1));
     renderRows("#comparison-plays", plays, play =>
         [play.game === "osu" ? "o!mania" : names[play.game], chartName(play), play.mods || "—", accuracyText(play),
@@ -283,13 +307,19 @@ save.addEventListener("change", async () => {
     const keys = saveMode.value;
     saveStatus.textContent = "Reading your Etterna save in this browser…";
     try {
-        const plays = await readSave(file);
+        const [plays, model] = await Promise.all([
+            readSave(file), loadEtternaRatingModel().catch(() => null)
+        ]);
         if (currentRead !== saveRead) return;
+        if (model) {
+            for (const play of plays) estimateFromSSR(play, model);
+        }
         saves.set(keys, plays);
         mode.value = keys;
         filter.querySelector('[value="etterna"]').checked = true;
         if (!Object.keys(modes).length) sort.value = "etterna";
-        saveStatus.textContent = `${plays.length} Etterna plays loaded for ${keys}K.`;
+        saveStatus.textContent = `${plays.length} Etterna plays loaded for ${keys}K.` +
+            (model ? "" : " SSR estimates are temporarily unavailable.");
         render();
         if (plays.length) results.scrollIntoView({block: "start"});
     } catch (error) {
@@ -331,11 +361,11 @@ ppButton.addEventListener("click", async () => {
             if (active.signal.aborted || saves.get(keys) !== plays) return;
             for (const [index, estimate] of data.estimates.entries()) {
                 const play = batch[index];
-                play.ppRange = estimate.range;
-                play.ppStatus = estimate.status;
-                play.ratings.pp = estimate.range
-                    ? estimate.range.reduce((sum, value) => sum + value, 0) / 2 : null;
-                if (estimate.range) rated++;
+                if (estimate.range) {
+                    play.ppRange = estimate.range;
+                    play.ratings.pp = (estimate.range[0] + estimate.range[1]) / 2;
+                    rated++;
+                }
             }
             render();
         }
