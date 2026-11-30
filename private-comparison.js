@@ -5,6 +5,10 @@ const status = document.querySelector("#comparison-status");
 const save = document.querySelector("#etterna-save");
 const saveMode = document.querySelector("#save-mode");
 const saveStatus = document.querySelector("#save-status");
+const ppControls = document.querySelector("#etterna-pp-controls");
+const ppCharts = document.querySelector("#etterna-pp-charts");
+const ppButton = document.querySelector("#etterna-pp-button");
+const ppStatus = document.querySelector("#etterna-pp-status");
 const results = document.querySelector("#comparison-results");
 const mode = document.querySelector("#comparison-mode");
 const sort = document.querySelector("#comparison-sort");
@@ -19,6 +23,7 @@ const saves = new Map();
 let modes = {};
 let request = null;
 let saveRead = 0;
+let ppRequest = null;
 
 function chartName(play) {
     return [play.title, play.difficulty].filter(Boolean).join(" · ");
@@ -40,8 +45,27 @@ function renderRows(target, plays, cells) {
     document.querySelector(target).replaceChildren(rows);
 }
 
+function ratingText(play, metric) {
+    if (metric === "pp" && play.ppRange) {
+        const [low, high] = play.ppRange.map(text);
+        return low === high ? `≈ ${low}` : `≈ ${low}–${high}`;
+    }
+    if (play.local && play.ratings[metric] == null) {
+        if (metric !== "pp") return "Needs chart/replay";
+        return ({
+            missing_chart: "Needs chart",
+            missing_judgements: "Needs judgements",
+            unsupported_rate: "Unsupported rate",
+            unavailable: "Unavailable"
+        })[play.ppStatus] || "Estimate PP";
+    }
+    return text(play.ratings[metric]);
+}
+
 function render() {
     results.hidden = !Object.keys(modes).length && !saves.size;
+    ppControls.hidden = !(saves.get(saveMode.value) || []).length;
+    ppButton.disabled = ppRequest != null;
     const current = modes[mode.value] || {};
     const selected = new Set([...filter.querySelectorAll(":checked")].map(input => input.value));
     const candidates = (current.plays || []).filter(play => selected.has(play.game));
@@ -51,8 +75,7 @@ function render() {
     plays.sort((a, b) => (b.ratings[sort.value] ?? -1) - (a.ratings[sort.value] ?? -1));
     renderRows("#comparison-plays", plays, play =>
         [play.game === "osu" ? "o!mania" : names[play.game], chartName(play), play.mods || "—", accuracyText(play),
-            ...metrics.map(metric => play.ratings[metric] == null && play.local
-                ? "Needs chart/replay" : text(play.ratings[metric]))]);
+            ...metrics.map(metric => ratingText(play, metric))]);
     document.querySelector("#comparison-coverage").textContent = [
         candidates.length ? `Showing ${complete.length} of ${candidates.length} public scores with all three ratings.` : "",
         imported.length ? `Showing ${imported.length} scores from your Etterna save.` : ""
@@ -136,6 +159,9 @@ function clearComparison() {
     request?.abort();
     request = null;
     saveRead++;
+    ppRequest?.abort();
+    ppCharts.value = "";
+    ppStatus.textContent = "";
     modes = {};
     saves.clear();
     save.value = "";
@@ -148,7 +174,38 @@ form.addEventListener("reset", clearComparison);
 window.addEventListener("pagehide", () => {
     form.reset();
 });
-for (const control of [mode, sort, filter, saveMode]) control.addEventListener("change", render);
+for (const control of [mode, sort, filter]) control.addEventListener("change", render);
+saveMode.addEventListener("change", () => {
+    ppStatus.textContent = "";
+    render();
+});
+
+function scoreEvidence(score) {
+    const read = selector => score.querySelector(selector)?.textContent.trim();
+    const count = selector => {
+        const value = read(selector);
+        return /^\d{1,7}$/.test(value || "") ? Number(value) : null;
+    };
+    const number = selector => {
+        const value = read(selector);
+        return value ? Number(value) : NaN;
+    };
+    if (read("wv") != null && read("wv") !== "3") return null;
+    const holds = score.querySelector("HoldNoteScores")
+        ? ["Held", "LetGo", "MissedHold"].map(kind => count(`HoldNoteScores > ${kind}`))
+        : [0, 0, 0];
+    if (holds.includes(null)) return null;
+    const mines = count("TapNoteScores > HitMine") || 0;
+    for (const [bucket, wife, scale] of [
+        ["TNSNormalized", number("SSRNormPercent"), 1],
+        ["TapNoteScores", number("WifeScore"), number("JudgeScale")]
+    ]) {
+        const taps = ["W1", "W2", "W3", "W4", "W5", "Miss"].map(kind => count(`${bucket} > ${kind}`));
+        if (wife >= 0 && wife <= 1 && scale >= 0.2 && scale <= 2 &&
+            !taps.includes(null) && taps.some(Boolean)) return {taps, holds, wife, scale, mines};
+    }
+    return null;
+}
 
 async function readSave(file) {
     const limit = 64 * 1024 * 1024;
@@ -198,6 +255,7 @@ async function readSave(file) {
                     game: "etterna", local: true, title: chart.getAttribute("Song") || "Unknown chart",
                     difficulty: chart.getAttribute("Steps"), mods: text(rate) + "×",
                     accuracy: wife != null && accuracy >= 0 && accuracy <= 1 ? accuracy * 100 : null,
+                    chart: chart.getAttribute("Key"), rate, evidence: scoreEvidence(score),
                     ratings: {etterna: ssr}
                 };
                 if (!best || ssr > best.ratings.etterna) best = play;
@@ -220,6 +278,8 @@ save.addEventListener("change", async () => {
     const file = save.files[0];
     if (!file) return;
     const currentRead = ++saveRead;
+    ppRequest?.abort();
+    ppStatus.textContent = "";
     const keys = saveMode.value;
     saveStatus.textContent = "Reading your Etterna save in this browser…";
     try {
@@ -236,5 +296,64 @@ save.addEventListener("change", async () => {
         if (currentRead === saveRead) saveStatus.textContent = error.message;
     } finally {
         if (currentRead === saveRead) save.value = "";
+    }
+});
+
+ppButton.addEventListener("click", async () => {
+    const keys = saveMode.value;
+    const plays = saves.get(keys);
+    if (!plays?.length || ppRequest) return;
+    const active = new AbortController();
+    ppRequest = active;
+    ppStatus.textContent = "Estimating PP from chart and judgement data…";
+    render();
+    try {
+        const files = [...ppCharts.files];
+        const uploadLimit = 16 * 1024 * 1024;
+        if (files.length > 32 || files.some(file => file.size > uploadLimit / 2)) {
+            throw new Error("Choose up to 32 chart files, each under 8 MB.");
+        }
+        if (files.reduce((total, file) => total + file.size, 0) > uploadLimit) {
+            throw new Error("Choose a smaller set of chart files.");
+        }
+        const charts = await Promise.all(files.map(file => file.text()));
+        let rated = 0;
+        for (let offset = 0; offset < plays.length; offset += 500) {
+            const batch = plays.slice(offset, offset + 500);
+            const scores = batch.map(({chart, rate, evidence}) => ({chart, rate, evidence}));
+            const body = JSON.stringify({keys: Number(keys), charts, scores});
+            if (new Blob([body]).size > uploadLimit) throw new Error("Choose a smaller set of chart files.");
+            const response = await fetch("/etterna-pp", {
+                method: "POST", headers: {"Content-Type": "application/json"}, body, signal: active.signal
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "PP estimates are unavailable.");
+            if (active.signal.aborted || saves.get(keys) !== plays) return;
+            for (const [index, estimate] of data.estimates.entries()) {
+                const play = batch[index];
+                play.ppRange = estimate.range;
+                play.ppStatus = estimate.status;
+                play.ratings.pp = estimate.range
+                    ? estimate.range.reduce((sum, value) => sum + value, 0) / 2 : null;
+                if (estimate.range) rated++;
+            }
+            render();
+        }
+        if (saveMode.value === keys) {
+            ppStatus.textContent = `Estimated osu!mania PP for ${rated} of ${plays.length} ${keys}K scores.`;
+        }
+        if (rated && saveMode.value === keys) {
+            mode.value = keys;
+            sort.value = "pp";
+            filter.querySelector('[value="etterna"]').checked = true;
+            results.scrollIntoView({block: "start"});
+        }
+    } catch (error) {
+        if (!active.signal.aborted) ppStatus.textContent = error.message;
+    } finally {
+        if (ppRequest === active) {
+            ppRequest = null;
+            render();
+        }
     }
 });

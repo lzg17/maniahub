@@ -14,6 +14,14 @@
   <label>Key mode <select id="save-mode"><option value="4">4K</option><option value="7">7K</option></select></label>
   <label class="save-picker">Etterna save <input id="etterna-save" type="file" accept=".xml,.gz"></label>
   <p id="save-status" role="status"></p>
+  <div id="etterna-pp-controls" hidden>
+    <p>Estimate osu!mania PP at 0.75×, 1.00×, or 1.50×. Use the server’s chart library
+      or choose the original <code>.sm</code> or <code>.ssc</code> files. The server receives
+      the chart keys, rates, and judgement data needed for the estimate.</p>
+    <label>Original charts <input id="etterna-pp-charts" type="file" accept=".sm,.ssc" multiple></label>
+    <button type="button" id="etterna-pp-button">Estimate PP</button>
+    <p id="etterna-pp-status" role="status"></p>
+  </div>
 </section>
 <section id="comparison-results" hidden>
   <div class="games" id="comparison-stats"></div>

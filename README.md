@@ -19,8 +19,8 @@ Etterna SSR. Players can also open an Etterna save in the browser to see their
 original scores. The save stays on their device.
 
 My next milestone is to deploy the browser app on my server and keep it
-available around the clock. Matching local Etterna charts and replays for
-cross-game calculations is still in development.
+available around the clock. The preview can estimate osu!mania PP from a matching Etterna chart and the
+judgement data in a local save. The imported save stays in the browser.
 
 ## How the comparison works
 
@@ -49,6 +49,10 @@ python3 maniahub.py serve --private --port 8010
 3. Choose **4K** or **7K**, select the games to show, and choose a sort order.
 4. To view your original Etterna scores, select a key mode under **Private
    Etterna save** and open your `Etterna.xml` or `Etterna.xml.gz` file.
+5. To estimate PP without a replay, choose the original `.sm` or `.ssc` chart
+   files and select **Estimate PP**. You can also use charts already in the
+   server's library. This sends chart keys, rates, and judgement data needed
+   for the estimate. Plays at 0.75×, 1.00×, and 1.50× are eligible.
 
 - [Operator setup and maintenance](docs/operator.md)
 - [Provider and calculator validation](docs/provider-validation.md)
