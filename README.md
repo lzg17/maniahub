@@ -1,11 +1,41 @@
 # ManiaHub
 
-ManiaHub compares plays across osu!mania, Quaver, and Etterna in one
-browser tab. It displays native ratings alongside cross-game calculations.
+## Project overview
 
-## Private comparison preview
+I built ManiaHub to make it easier for rhythm game players to compare scores
+from osu!mania, Quaver, and Etterna in one place. My goal is to host ManiaHub on
+my own server so players can use it in a browser any time without installing
+anything.
 
-Run locally from your checkout:
+![ManiaHub's score comparison table with 4K selected](docs/local-preview.png)
+
+*ManiaHub’s local preview showing sample score comparisons with the 4K filter selected.*
+
+## Current result and next steps
+
+The local preview lets players look up public scores, switch between 4-key and
+7-key charts, filter by game, and sort plays by osu!mania PP, Quaver rating, or
+Etterna SSR. Players can also open an Etterna save in the browser to see their
+original scores. The save stays on their device.
+
+My next milestone is to deploy the browser app on my server and keep it
+available around the clock. Matching local Etterna charts and replays for
+cross-game calculations is still in development.
+
+## How the comparison works
+
+ManiaHub displays each game's original ratings alongside cross-game
+calculations when the required inputs are available. The calculations use the
+chart, recorded playback rate, and score inputs. Quaver rating and Etterna SSR
+use recorded accuracy, while osu!mania PP uses judgement counts. The table
+rounds displayed accuracy to two decimal places. The calculators use the full
+recorded precision.
+
+The local server fetches public scores on demand and discards each comparison
+database after building the response. It uses the host's configured osu!
+credentials and calculator adapters.
+
+## Run the local preview
 
 ```sh
 python3 maniahub.py serve --private --port 8010
@@ -13,28 +43,9 @@ python3 maniahub.py serve --private --port 8010
 
 1. Open [the local preview](http://127.0.0.1:8010).
 2. Enter a username or profile link for any game and select **Compare**.
-3. Choose **4K** or **7K**, select games to show, and sort by PP, Quaver rating,
-   or Etterna SSR.
-4. For private Etterna data, select your key mode and open your
-   `Etterna.xml` or `Etterna.xml.gz` to see its native scores.
-
-The server fetches public provider data on demand and discards each
-comparison database after building the response. There are no saved
-profile pages, accounts, or profile directory in this mode. The host
-uses its configured osu! credentials and calculator adapters. The
-Etterna save stays in the browser.
-
-Cross-game calculations use the chart, recorded rate, and score inputs.
-Quaver rating and Etterna SSR use recorded accuracy. osu!mania PP uses
-judgement counts. The display rounds accuracy to two decimal places
-while the calculators use the full recorded precision.
-
-## Deployment status
-
-Keep this preview local. Browser-side Songs and ReplaysV2 matching and
-cross-game calculations for private Etterna plays are still in development.
-The legacy server and SQLite importer remain available for local calculator
-development.
+3. Choose **4K** or **7K**, select the games to show, and choose a sort order.
+4. To view your original Etterna scores, select a key mode under **Private
+   Etterna save** and open your `Etterna.xml` or `Etterna.xml.gz` file.
 
 - [Operator setup and maintenance](docs/operator.md)
 - [Provider and calculator validation](docs/provider-validation.md)
