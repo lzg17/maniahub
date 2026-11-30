@@ -21,14 +21,15 @@
     <div class="comparison-controls">
       <label>Key mode <select id="comparison-mode"><option value="4">4K</option><option value="7">7K</option></select></label>
       <fieldset id="games-filter"><legend>Games</legend>
-        <label><input type="checkbox" value="osu" checked> osu!mania</label>
+        <label><input type="checkbox" value="osu" checked> o!mania</label>
         <label><input type="checkbox" value="quaver" checked> Quaver</label>
         <label><input type="checkbox" value="etterna" checked> Etterna</label>
       </fieldset>
       <label>Sort <select id="comparison-sort"><option value="pp">PP</option><option value="quaver">Quaver rating</option><option value="etterna">Etterna SSR</option></select></label>
     </div>
     <div class="table-scroll">
-      <table>
+      <table class="comparison-table">
+        <colgroup><col span="4"><col span="3" class="comparison-rating-column"></colgroup>
         <thead><tr><th>Game</th><th>Chart</th><th>Mods / rate</th><th>Accuracy</th><th>PP</th><th>Quaver rating</th><th>Etterna SSR</th></tr></thead>
         <tbody id="comparison-plays"></tbody>
       </table>

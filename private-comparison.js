@@ -50,7 +50,7 @@ function render() {
     const plays = [...complete, ...imported];
     plays.sort((a, b) => (b.ratings[sort.value] ?? -1) - (a.ratings[sort.value] ?? -1));
     renderRows("#comparison-plays", plays, play =>
-        [names[play.game], chartName(play), play.mods || "—", accuracyText(play),
+        [play.game === "osu" ? "o!mania" : names[play.game], chartName(play), play.mods || "—", accuracyText(play),
             ...metrics.map(metric => play.ratings[metric] == null && play.local
                 ? "Needs chart/replay" : text(play.ratings[metric]))]);
     document.querySelector("#comparison-coverage").textContent = [

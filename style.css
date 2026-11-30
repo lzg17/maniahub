@@ -122,6 +122,24 @@ th[aria-sort] { color: #edf2fb; }
   gap: 1rem;
   padding: 1rem;
 }
-.comparison-controls fieldset { display: flex; flex-wrap: wrap; gap: .65rem; border: 0; margin: 0; padding: 0; }
+#games-filter {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: .65rem;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-inline-size: 0;
+}
+#games-filter label { white-space: nowrap; }
 .comparison-controls fieldset legend { padding: 0; margin-bottom: .25rem; }
 .comparison-controls > label:last-child { margin-left: auto; }
+
+
+.comparison-table { min-width: 45rem; }
+.comparison-rating-column { width: 7.5rem; }
+.comparison-table tr > :first-child { white-space: nowrap; }
+
+@media (max-width: 23rem) {
+  #games-filter { grid-template-columns: 1fr; }
+}
